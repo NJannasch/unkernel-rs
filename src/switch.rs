@@ -9,12 +9,13 @@
 //! - Optional per-port NAT uplink ([`NetStack`]) so nodes can talk to each other over L2/L3
 //!   **and** optionally reach the internet with full VMI / TLS inspection.
 
+use crate::limits::FrameQueue;
 use crate::net::{
     ETH_ARP, ETH_IP, GW_IP, GW_MAC, MASK_IP, NET_IP, NetDevice, NetStack, build_switch_dhcp_reply,
 };
 use serde::Serialize;
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::collections::{BinaryHeap, HashMap};
 use std::fs::File;
 use std::io::Write;
 use std::net::Ipv4Addr;
@@ -75,7 +76,7 @@ struct PortInner {
     node: String,
     mac: [u8; 6],
     ip: [u8; 4],
-    rx_queue: VecDeque<Vec<u8>>,
+    rx_queue: FrameQueue,
     raise_irq: RaiseIrqFn,
     uplink: Option<Arc<NetStack>>,
     link_up: bool,
@@ -89,7 +90,7 @@ struct PortInner {
 
 struct SwitchInner {
     ports: Vec<PortInner>,
-    mac_table: HashMap<[u8; 6], usize>,
+    mac_table: HashMap<[u8; 6], (usize, Instant)>,
     pcap: Option<PcapNgWriter>,
 }
 
@@ -102,6 +103,7 @@ struct DelayedFrames {
 #[derive(Default)]
 struct DelayState {
     frames: BinaryHeap<Reverse<ScheduledFrame>>,
+    bytes: usize,
     sequence: u64,
     started: bool,
     stopped: bool,
@@ -117,7 +119,9 @@ impl DelayedFrames {
             };
             let wait = due.saturating_duration_since(Instant::now());
             if wait.is_zero() {
-                return pending.frames.pop().map(|Reverse(frame)| frame);
+                let Reverse(frame) = pending.frames.pop()?;
+                pending.bytes -= frame.3.len();
+                return Some(frame);
             }
             let (state, _) = self
                 .wake
@@ -133,6 +137,7 @@ impl DelayedFrames {
 pub struct VirtualSwitch {
     name: String,
     inner: Mutex<SwitchInner>,
+    queued_bytes: AtomicU64,
     total_frames: AtomicU64,
     prng_state: AtomicU64,
     delayed: Arc<DelayedFrames>,
@@ -156,6 +161,7 @@ impl VirtualSwitch {
                 mac_table: HashMap::new(),
                 pcap: None,
             }),
+            queued_bytes: AtomicU64::new(0),
             total_frames: AtomicU64::new(0),
             prng_state: AtomicU64::new(0x9e37_79b9_7f4a_7c15),
             delayed: Arc::new(DelayedFrames::default()),
@@ -189,7 +195,7 @@ impl VirtualSwitch {
             node: node_name.into(),
             mac,
             ip,
-            rx_queue: VecDeque::new(),
+            rx_queue: FrameQueue::default(),
             raise_irq,
             uplink,
             link_up: true,
@@ -285,7 +291,10 @@ impl VirtualSwitch {
         let mut out: Vec<MacTableEntry> = inner
             .mac_table
             .iter()
-            .filter_map(|(&mac, &pid)| {
+            .filter_map(|(&mac, &(pid, seen))| {
+                if seen.elapsed() >= Duration::from_secs(300) {
+                    return None;
+                }
                 inner.ports.get(pid).map(|p| MacTableEntry {
                     mac: format_mac(mac),
                     port_id: pid,
@@ -328,9 +337,26 @@ impl VirtualSwitch {
         sample < pct
     }
 
+    fn enqueue(&self, port: &mut PortInner, frame: Vec<u8>) -> bool {
+        // Queue mutations hold the switch lock, including receive and detach.
+        let charge = frame.len() as u64 + 64;
+        if self.queued_bytes.load(Ordering::Relaxed) + charge > 8 << 20
+            || !port.rx_queue.push(frame)
+        {
+            port.dropped_frames += 1;
+            return false;
+        }
+        self.queued_bytes.fetch_add(charge, Ordering::Relaxed);
+        port.rx_frames += 1;
+        true
+    }
+
     /// Deliver an uplink NAT reply frame back into a port (recording it in PCAPng and honoring
     /// link-cut / drop / delay state).
     pub fn inject_uplink_reply(self: &Arc<Self>, port_id: usize, frame: Vec<u8>) {
+        if frame.len() > 65535 {
+            return;
+        }
         let delivery = {
             let mut inner = self.inner.lock().unwrap();
             let SwitchInner { ports, pcap, .. } = &mut *inner;
@@ -352,8 +378,9 @@ impl VirtualSwitch {
             }
             self.total_frames.fetch_add(1, Ordering::Relaxed);
             if delay_ms == 0 {
-                port.rx_frames += 1;
-                port.rx_queue.push_back(frame);
+                if !self.enqueue(port, frame) {
+                    return;
+                }
                 Some((port.raise_irq.clone(), None))
             } else {
                 Some((port.raise_irq.clone(), Some((delay_ms, frame))))
@@ -382,7 +409,7 @@ impl VirtualSwitch {
             return false;
         };
         let mut pending = self.delayed.pending.lock().unwrap();
-        if pending.frames.len() >= MAX_DELAYED_FRAMES {
+        if pending.frames.len() >= MAX_DELAYED_FRAMES || frame.len() > (4 << 20) - pending.bytes {
             return false;
         }
         if !pending.started {
@@ -404,6 +431,7 @@ impl VirtualSwitch {
             }
             pending.started = true;
         }
+        pending.bytes += frame.len();
         let sequence = pending.sequence;
         pending.sequence = sequence.wrapping_add(1);
         pending
@@ -423,15 +451,16 @@ impl VirtualSwitch {
                 port.dropped_frames += 1;
                 return;
             }
-            port.rx_frames += 1;
-            port.rx_queue.push_back(frame);
+            if !self.enqueue(port, frame) {
+                return;
+            }
             port.raise_irq.clone()
         };
         (irq)();
     }
 
     fn forward_from_port(self: &Arc<Self>, src_port_id: usize, frame: &[u8]) {
-        if frame.len() < 14 {
+        if !(14..=65535).contains(&frame.len()) {
             return;
         }
         let mut dst_mac = [0u8; 6];
@@ -441,7 +470,7 @@ impl VirtualSwitch {
         let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
 
         let mut immediate_irqs: Vec<RaiseIrqFn> = Vec::new();
-        let mut delayed_deliveries: Vec<(usize, u64, Vec<u8>)> = Vec::new();
+        let mut delayed_deliveries: Vec<(usize, u64)> = Vec::new();
         let mut uplink_target: Option<Arc<NetStack>> = None;
         let mut local_dhcp_reply: Option<Vec<u8>> = None;
 
@@ -472,7 +501,16 @@ impl VirtualSwitch {
 
             // Learn source MAC (ignore multicast/broadcast source MACs)
             if (src_mac[0] & 1) == 0 {
-                inner.mac_table.insert(src_mac, src_port_id);
+                if inner.mac_table.len() >= 2048 && !inner.mac_table.contains_key(&src_mac) {
+                    inner
+                        .mac_table
+                        .retain(|_, (_, seen)| seen.elapsed() < Duration::from_secs(300));
+                }
+                if inner.mac_table.len() < 2048 || inner.mac_table.contains_key(&src_mac) {
+                    inner
+                        .mac_table
+                        .insert(src_mac, (src_port_id, Instant::now()));
+                }
             }
 
             // Record every L2 frame in PCAPng
@@ -503,7 +541,11 @@ impl VirtualSwitch {
             let known_dst = if is_broadcast_or_mcast {
                 None
             } else {
-                inner.mac_table.get(&dst_mac).copied()
+                inner
+                    .mac_table
+                    .get(&dst_mac)
+                    .filter(|(_, seen)| seen.elapsed() < Duration::from_secs(300))
+                    .map(|(id, _)| *id)
             };
 
             match known_dst {
@@ -512,10 +554,8 @@ impl VirtualSwitch {
                         if dst.closed || !dst.link_up || self.should_drop(dst.drop_pct) {
                             dst.dropped_frames += 1;
                         } else if dst.delay_ms > 0 {
-                            delayed_deliveries.push((dst_id, dst.delay_ms, frame.to_vec()));
-                        } else {
-                            dst.rx_frames += 1;
-                            dst.rx_queue.push_back(frame.to_vec());
+                            delayed_deliveries.push((dst_id, dst.delay_ms));
+                        } else if self.enqueue(dst, frame.to_vec()) {
                             immediate_irqs.push(dst.raise_irq.clone());
                         }
                     }
@@ -538,10 +578,8 @@ impl VirtualSwitch {
                             continue;
                         }
                         if dst.delay_ms > 0 {
-                            delayed_deliveries.push((idx, dst.delay_ms, frame.to_vec()));
-                        } else {
-                            dst.rx_frames += 1;
-                            dst.rx_queue.push_back(frame.to_vec());
+                            delayed_deliveries.push((idx, dst.delay_ms));
+                        } else if self.enqueue(dst, frame.to_vec()) {
                             immediate_irqs.push(dst.raise_irq.clone());
                         }
                     }
@@ -552,8 +590,8 @@ impl VirtualSwitch {
         for irq in immediate_irqs {
             (irq)();
         }
-        for (dst_id, delay_ms, f) in delayed_deliveries {
-            self.schedule_delayed_delivery(dst_id, delay_ms, f);
+        for (dst_id, delay_ms) in delayed_deliveries {
+            self.schedule_delayed_delivery(dst_id, delay_ms, frame.to_vec());
         }
         if let Some(up) = uplink_target {
             up.send_frame(frame);
@@ -618,10 +656,11 @@ impl NetDevice for SwitchPort {
 
     fn recv_frame(&self) -> Option<Vec<u8>> {
         let mut inner = self.switch.inner.lock().unwrap();
-        inner
-            .ports
-            .get_mut(self.port_id)
-            .and_then(|p| p.rx_queue.pop_front())
+        let frame = inner.ports.get_mut(self.port_id)?.rx_queue.pop_front()?;
+        self.switch
+            .queued_bytes
+            .fetch_sub(frame.len() as u64 + 64, Ordering::Relaxed);
+        Some(frame)
     }
 
     fn send_frame(&self, frame: &[u8]) {
@@ -631,10 +670,25 @@ impl NetDevice for SwitchPort {
     fn shutdown(&self) {
         let uplink = {
             let mut inner = self.switch.inner.lock().unwrap();
+            inner.mac_table.retain(|_, (id, _)| *id != self.port_id);
+            let mut pending = self.switch.delayed.pending.lock().unwrap();
+            pending
+                .frames
+                .retain(|Reverse((_, _, id, _))| *id != self.port_id);
+            pending.bytes = pending
+                .frames
+                .iter()
+                .map(|Reverse((_, _, _, f))| f.len())
+                .sum();
+            drop(pending);
             if let Some(p) = inner.ports.get_mut(self.port_id) {
                 p.closed = true;
                 p.link_up = false;
-                p.rx_queue.clear();
+                while let Some(frame) = p.rx_queue.pop_front() {
+                    self.switch
+                        .queued_bytes
+                        .fetch_sub(frame.len() as u64 + 64, Ordering::Relaxed);
+                }
                 p.uplink.take()
             } else {
                 None
@@ -748,6 +802,22 @@ impl PcapNgWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutdown_releases_queued_frames_and_learned_addresses() {
+        let switch = VirtualSwitch::new("switch");
+        let (ma, ia) = VirtualSwitch::allocate_identity(0);
+        let (mb, ib) = VirtualSwitch::allocate_identity(1);
+        let a = switch.add_port("a", ma, ia, Arc::new(|| {}), None);
+        let b = switch.add_port("b", mb, ib, Arc::new(|| {}), None);
+        a.send_frame(&eth_frame(mb, ma, b"hello"));
+        b.send_frame(&eth_frame(ma, mb, b"reply"));
+        a.recv_frame().unwrap();
+        assert!(switch.queued_bytes.load(Ordering::Relaxed) > 0);
+        b.shutdown();
+        assert_eq!(switch.queued_bytes.load(Ordering::Relaxed), 0);
+        assert!(switch.mac_table().iter().all(|e| e.port_id != b.port_id()));
+    }
 
     #[test]
     fn delayed_frames_are_delivered_in_deadline_order() {

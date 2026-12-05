@@ -332,6 +332,11 @@ pub struct PyBootTimings {
 #[pymethods]
 impl PyBootTimings {
     #[getter]
+    fn cpus(&self) -> u32 {
+        self.inner.cpus
+    }
+
+    #[getter]
     fn module_load_ms(&self) -> u64 {
         self.inner.module_load_ms
     }
@@ -384,9 +389,39 @@ impl PyVmSnapshot {
 
     /// Load a portable `.uksnap` file previously created by `VmSnapshot.save()`.
     #[staticmethod]
-    fn load(py: Python<'_>, path: String) -> PyResult<Self> {
+    #[pyo3(signature = (path, *, mounts=None, data_disk=None, bundle_file=None, distro_file=None, image=None, cpus=1, memory_mib=128, kernel_version=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn load(
+        py: Python<'_>,
+        path: String,
+        mounts: Option<Vec<String>>,
+        data_disk: Option<PathBuf>,
+        bundle_file: Option<PathBuf>,
+        distro_file: Option<PathBuf>,
+        image: Option<String>,
+        cpus: u32,
+        memory_mib: u32,
+        kernel_version: Option<String>,
+    ) -> PyResult<Self> {
+        let mounts = mounts
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| MountSpec::parse(&s).map_err(to_py_err))
+            .collect::<PyResult<Vec<_>>>()?;
+        let local = VmConfig {
+            mounts,
+            data_disk,
+            bundle_file,
+            distro_file,
+            image,
+            cpus,
+            memory_mib,
+            unkernel_version: kernel_version.unwrap_or_else(|| DEFAULT_UNKERNEL_VERSION.into()),
+            offline: true,
+            ..VmConfig::default()
+        };
         let snap = py
-            .detach(move || RsVmSnapshot::load(&path))
+            .detach(move || RsVmSnapshot::load_with_config(&path, &local))
             .map_err(to_py_err)?;
         Ok(Self { inner: snap })
     }
@@ -714,6 +749,7 @@ impl PyVm {
     #[pyo3(signature = (
         *,
         memory_mib=128,
+        cpus=1,
         distro="alpine",
         distro_file=None,
         image=None,
@@ -722,6 +758,7 @@ impl PyVm {
         unkernel_version=None,
         offline=false,
         rebuild_cache=false,
+        no_disk_cache=false,
         jit=true,
         mounts=None,
         data_disk=None,
@@ -755,6 +792,7 @@ impl PyVm {
     fn new(
         py: Python<'_>,
         memory_mib: u32,
+        cpus: u32,
         distro: Option<&str>,
         distro_file: Option<String>,
         image: Option<String>,
@@ -763,6 +801,7 @@ impl PyVm {
         unkernel_version: Option<String>,
         offline: bool,
         rebuild_cache: bool,
+        no_disk_cache: bool,
         jit: bool,
         mounts: Option<Vec<String>>,
         data_disk: Option<String>,
@@ -828,6 +867,7 @@ impl PyVm {
 
         let cfg = VmConfig {
             memory_mib,
+            cpus,
             distro,
             distro_file: distro_file.map(PathBuf::from),
             image,
@@ -837,6 +877,7 @@ impl PyVm {
                 .unwrap_or_else(|| DEFAULT_UNKERNEL_VERSION.to_string()),
             offline,
             rebuild_cache,
+            no_disk_cache,
             jit,
             mounts: parsed_mounts,
             data_disk: data_disk.map(PathBuf::from),
@@ -1125,12 +1166,14 @@ fn default_cache_dir() -> String {
 #[pyo3(signature = (
     *,
     memory_mib=128,
+    cpus=1,
     distro="alpine",
     distro_file=None,
     bundle_file=None,
     cache_dir=None,
     unkernel_version=None,
     offline=false,
+    no_disk_cache=false,
     jit=true,
     mounts=None,
     data_disk=None,
@@ -1146,17 +1189,20 @@ fn default_cache_dir() -> String {
     mitm_insecure_upstream=false,
     sandbox=false,
     require_sandbox=false,
+    snapshot_dir=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn run_mcp_stdio(
     py: Python<'_>,
     memory_mib: u32,
+    cpus: u32,
     distro: Option<&str>,
     distro_file: Option<String>,
     bundle_file: Option<String>,
     cache_dir: Option<String>,
     unkernel_version: Option<String>,
     offline: bool,
+    no_disk_cache: bool,
     jit: bool,
     mounts: Option<Vec<String>>,
     data_disk: Option<String>,
@@ -1172,6 +1218,7 @@ fn run_mcp_stdio(
     mitm_insecure_upstream: bool,
     sandbox: bool,
     require_sandbox: bool,
+    snapshot_dir: Option<PathBuf>,
 ) -> PyResult<()> {
     let mut parsed_mounts = Vec::new();
     if let Some(specs) = mounts {
@@ -1196,6 +1243,7 @@ fn run_mcp_stdio(
     };
     let cfg = VmConfig {
         memory_mib,
+        cpus,
         distro,
         distro_file: distro_file.map(PathBuf::from),
         image: None,
@@ -1204,6 +1252,7 @@ fn run_mcp_stdio(
         unkernel_version: unkernel_version.unwrap_or_else(|| DEFAULT_UNKERNEL_VERSION.to_string()),
         offline,
         rebuild_cache: false,
+        no_disk_cache,
         jit,
         mounts: parsed_mounts,
         data_disk: data_disk.map(PathBuf::from),
@@ -1221,7 +1270,7 @@ fn run_mcp_stdio(
         forward_console: false,
         tcp_console: None,
     };
-    py.detach(move || unkernel_rs::run_mcp_stdio(cfg))
+    py.detach(move || unkernel_rs::mcp::run_mcp_stdio_in(cfg, snapshot_dir))
         .map_err(to_py_err)
 }
 
@@ -1250,9 +1299,29 @@ impl PyRamSnapshot {
     }
 
     #[staticmethod]
-    fn load(py: Python<'_>, path: String) -> PyResult<Self> {
+    #[pyo3(signature = (path, *, bundle_file=None, distro_file=None, kernel_version=None, cpus=16, memory_mib=2048))]
+    fn load(
+        py: Python<'_>,
+        path: String,
+        bundle_file: Option<PathBuf>,
+        distro_file: Option<PathBuf>,
+        kernel_version: Option<String>,
+        cpus: u32,
+        memory_mib: u32,
+    ) -> PyResult<Self> {
+        let mut local = VmConfig {
+            bundle_file,
+            distro_file,
+            cpus,
+            memory_mib,
+            offline: true,
+            ..VmConfig::default()
+        };
+        if let Some(version) = kernel_version {
+            local.unkernel_version = version;
+        }
         let inner = py
-            .detach(move || RsRamSnapshot::load(path))
+            .detach(move || RsRamSnapshot::load_with_config(path, &local))
             .map_err(to_py_err)?;
         Ok(Self { inner })
     }
@@ -1348,7 +1417,7 @@ impl PyVsockStream {
     }
 }
 
-#[pymodule]
+#[pymodule(gil_used = true)]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("DEFAULT_UNKERNEL_VERSION", DEFAULT_UNKERNEL_VERSION)?;
     m.add_function(wrap_pyfunction!(default_cache_dir, m)?)?;

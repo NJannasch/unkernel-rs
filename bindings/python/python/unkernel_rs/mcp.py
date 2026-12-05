@@ -12,8 +12,14 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         description="Model Context Protocol (MCP) stdio server backed by a sandboxed Linux 7.x Wasm micro-VM",
     )
     parser.add_argument("--mem", type=int, default=128, help="Guest RAM in MiB (default: 128)")
+    parser.add_argument("--cpus", type=int, default=1, help="Guest virtual CPUs (1 to 16)")
     parser.add_argument("--distro", default="alpine", help='Distro image ("alpine", "debian", or "none")')
     parser.add_argument("--bundle", default=None, help="Custom unkernel.wasm bundle path")
+    parser.add_argument(
+        "--no-disk-cache",
+        action="store_true",
+        help="Compile from Wasm without using cached native code",
+    )
     parser.add_argument(
         "--mount",
         action="append",
@@ -21,6 +27,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         help="Host directory mount HOST:GUEST[:ro|rw|cow] (repeatable)",
     )
     parser.add_argument("--disk", default=None, help="Persistent ext4 overlay disk path")
+    parser.add_argument("--snapshot-dir", help="Directory for portable MCP snapshot files")
     parser.add_argument("--disk-snapshot", action="store_true", help="Keep ext4 writes in-memory (CoW)")
     parser.add_argument("--net", action="store_true", help="Enable outbound user-space NAT networking")
     parser.add_argument("--allow-lan", action="store_true", help="Allow outbound LAN/loopback IPv4")
@@ -47,8 +54,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
 
     run_mcp_stdio(
         memory_mib=args.mem,
+        cpus=args.cpus,
         distro=args.distro,
         bundle_file=args.bundle,
+        no_disk_cache=args.no_disk_cache,
         mounts=args.mount or None,
         data_disk=args.disk,
         data_disk_snapshot=args.disk_snapshot,
@@ -58,6 +67,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         port_forwards=args.publish or None,
         vmi_tls=args.vmi_tls,
         sandbox=args.sandbox,
+        snapshot_dir=args.snapshot_dir,
     )
 
 

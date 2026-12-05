@@ -5,8 +5,8 @@ Native Rust + `wasmtime` host library and CLI for [`pithings/unkernel`](https://
 ## Architecture
 
 - **Library + binary crate:** `src/lib.rs` exports the embeddable Rust API (`Vm`, `VmConfig`, `ExecOptions`, `Mount`); `src/main.rs` provides the `unkernel-rs` CLI (`exec`, `shell`, `serve`, `bench`, `fetch`).
-- **Task switching without JSPI:** Unpacks the SMP kernel patch (`unkernel.kernel.smp.kwpatch`) natively in `src/kwpatch.rs`. Because the SMP module uses `SharedMemory`, 38 passive data segments initialized atomically once, and only 5 mutable globals (`__stack_pointer`, `__tls_base`, `current`, `kw_irq_flags`, `kw_irq_word`), each Linux kernel task runs in its own `wasmtime::Store` + `Instance` on an OS thread cooperatively (`wasm_cpu_count = 1`), exchanging the 5 globals over an `mpsc::sync_channel(1)`.
-- **Guest JIT:** `src/jit.rs` implements `kw_host_jit_*` using Cranelift (`wasmtime::Module::new`) and syncs compiled slots across per-task `Store`s via an atomic `jit_epoch` counter.
+- **Task switching without JSPI:** Unpacks the SMP kernel patch (`unkernel.kernel.smp.kwpatch`) natively in `src/kwpatch.rs`. The vCPUs share linear memory and initialize passive data segments once. Each vCPU runs one Linux task at a time, handing its 5 mutable Wasm globals and execution token between per-task `Store`s on OS threads. Secondary CPUs start at `kw_secondary_entry(idle)`. The host supports 1 to 16 vCPUs and defaults to one.
+- **Guest JIT:** `src/jit.rs` implements `kw_host_jit_*` using Cranelift (`wasmtime::Module::new`). JIT slots and their epoch belong to one vCPU and are synchronized across that CPU's per-task `Store`s.
 - **Host I/O & isolation:** `src/vsock.rs`, `src/kwtty.rs`, and `src/fs9p.rs` expose structured `exec` and scoped host 9P2000.L mounts without exposing host networking or host paths outside configured mounts. `src/sandbox.rs` applies `wasmtime` resource/epoch limits and Linux Landlock + `PR_SET_NO_NEW_PRIVS` self-sandboxing.
 
 ## Licensing Boundary

@@ -6,12 +6,14 @@ def default_cache_dir() -> str: ...
 def run_mcp_stdio(
     *,
     memory_mib: int = 128,
+    cpus: int = 1,
     distro: Optional[str] = "alpine",
     distro_file: Optional[str] = None,
     bundle_file: Optional[str] = None,
     cache_dir: Optional[str] = None,
     unkernel_version: Optional[str] = None,
     offline: bool = False,
+    no_disk_cache: bool = False,
     jit: bool = True,
     mounts: Optional[Sequence[str]] = None,
     data_disk: Optional[str] = None,
@@ -27,6 +29,7 @@ def run_mcp_stdio(
     mitm_insecure_upstream: bool = False,
     sandbox: bool = False,
     require_sandbox: bool = False,
+    snapshot_dir: Optional[str] = None,
 ) -> None: ...
 
 class ExecResult:
@@ -71,6 +74,8 @@ class ProcInfo:
 
 class BootTimings:
     @property
+    def cpus(self) -> int: ...
+    @property
     def module_load_ms(self) -> int: ...
     @property
     def from_cwasm_cache(self) -> bool: ...
@@ -87,7 +92,12 @@ ApprovalCallback = Callable[[dict[str, Any]], Union[str, bool]]
 class VmSnapshot:
     def save(self, path: str) -> None: ...
     @staticmethod
-    def load(path: str) -> "VmSnapshot": ...
+    def load(
+        path: str, *, mounts: Optional[Sequence[str]] = None, data_disk: Optional[str] = None,
+        bundle_file: Optional[str] = None, distro_file: Optional[str] = None,
+        image: Optional[str] = None, cpus: int = 1, memory_mib: int = 128,
+        kernel_version: Optional[str] = None,
+    ) -> "VmSnapshot": ...
     def branch(
         self,
         *,
@@ -151,7 +161,10 @@ class RamSnapshot:
     def saved_bytes(self) -> int: ...
     def save(self, path: str) -> None: ...
     @staticmethod
-    def load(path: str) -> "RamSnapshot": ...
+    def load(
+        path: str, *, bundle_file: Optional[str] = None, distro_file: Optional[str] = None,
+        kernel_version: Optional[str] = None, cpus: int = 16, memory_mib: int = 2048,
+    ) -> "RamSnapshot": ...
     def restore(self) -> "Vm": ...
 
 class VsockStream:
@@ -167,6 +180,7 @@ class Vm:
         self,
         *,
         memory_mib: int = 128,
+        cpus: int = 1,
         distro: Optional[str] = "alpine",
         distro_file: Optional[str] = None,
         image: Optional[str] = None,
@@ -175,6 +189,7 @@ class Vm:
         unkernel_version: Optional[str] = None,
         offline: bool = False,
         rebuild_cache: bool = False,
+        no_disk_cache: bool = False,
         jit: bool = True,
         mounts: Optional[Sequence[str]] = None,
         data_disk: Optional[str] = None,

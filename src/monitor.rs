@@ -190,11 +190,14 @@ pub type AuditCallback = Arc<dyn Fn(AuditEvent) + Send + Sync>;
 pub type ApprovalCallback = Arc<dyn Fn(&ApprovalRequest) -> ApprovalDecision + Send + Sync>;
 
 /// Monitoring, interactive approval, and freeze-on-ask configuration for [`crate::VmConfig`].
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MonitorConfig {
     /// Emit audit events to this callback (in addition to `audit_file` if set).
+    #[serde(skip)]
     pub audit_callback: Option<AuditCallback>,
     /// Optional pre-opened JSONL audit log file (opened before Landlock).
+    #[serde(skip)]
     pub audit_file: Option<Arc<Mutex<File>>>,
     /// Emit audit events even when no approval gates are enabled.
     pub audit_enabled: bool,
@@ -208,6 +211,7 @@ pub struct MonitorConfig {
     pub freeze_on_ask: bool,
     /// Optional synchronous callback for resolving approvals; when `None`, approvals wait on
     /// [`crate::Vm::resolve_approval`] (used by NDJSON `serve` mode and async controllers).
+    #[serde(skip)]
     pub approval_callback: Option<ApprovalCallback>,
 }
 
@@ -274,10 +278,10 @@ impl PauseController {
     /// Increment pause refcount and interrupt all running Wasmtime kthreads immediately.
     /// Returns `true` if this call transitioned the VM from running -> paused.
     pub fn pause(&self) -> bool {
+        let mut g = self.inner.lock().unwrap();
         if self.aborted.load(Ordering::SeqCst) {
             return false;
         }
-        let mut g = self.inner.lock().unwrap();
         g.depth += 1;
         if g.depth == 1 {
             g.paused_since = Some(Instant::now());
@@ -294,7 +298,7 @@ impl PauseController {
     /// Returns `Some(paused_ms)` if this call transitioned paused -> running.
     pub fn resume(&self) -> Option<u64> {
         let mut g = self.inner.lock().unwrap();
-        if g.depth == 0 {
+        if g.depth == 0 || self.aborted.load(Ordering::SeqCst) {
             return None;
         }
         g.depth -= 1;
@@ -500,35 +504,41 @@ impl Monitor {
             proc: proc_info.clone(),
         };
 
-        let froze = if self.cfg.freeze_on_ask {
-            self.pause_vm(format!("approval #{id}: {target}"))
-        } else {
-            false
+        // Every request takes a pause reference, including while another request
+        // or the host already holds one. Only the first emits a pause event.
+        if self.cfg.freeze_on_ask {
+            self.pause_vm(format!("approval #{id}: {target}"));
+        }
+
+        let announce = || {
+            self.emit(AuditEvent::ApprovalRequired {
+                ts_ms: now_unix_ms(),
+                approval_id: id,
+                kind,
+                target: target.clone(),
+                detail,
+                proc: proc_info,
+            });
         };
 
-        self.emit(AuditEvent::ApprovalRequired {
-            ts_ms: now_unix_ms(),
-            approval_id: id,
-            kind,
-            target: target.clone(),
-            detail,
-            proc: proc_info,
-        });
-
         let decision = if let Some(cb) = &self.cfg.approval_callback {
+            announce();
             cb(&req)
         } else {
             let (tx, rx) = mpsc::sync_channel(1);
             {
                 let mut map = self.pending.lock().unwrap();
                 if self.closed.load(Ordering::SeqCst) {
-                    if froze {
+                    drop(map);
+                    if self.cfg.freeze_on_ask {
                         self.resume_vm();
                     }
                     return ApprovalDecision::DenyOnce;
                 }
                 map.insert(id, PendingApproval { req, tx });
             }
+            // A controller may answer synchronously from its audit callback.
+            announce();
             rx.recv().unwrap_or(ApprovalDecision::DenyOnce)
         };
 
@@ -550,7 +560,7 @@ impl Monitor {
             decision,
         });
 
-        if froze {
+        if self.cfg.freeze_on_ask {
             self.resume_vm();
         }
         decision
@@ -821,6 +831,44 @@ pub fn format_net_target(domain: Option<&str>, ip: Ipv4Addr, port: u16) -> (Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approval_releases_only_its_own_pause() {
+        let cfg = MonitorConfig {
+            freeze_on_ask: true,
+            approval_callback: Some(Arc::new(|_| ApprovalDecision::DenyOnce)),
+            ..MonitorConfig::default()
+        };
+        let monitor = Monitor::new(cfg, PauseController::new(Engine::default()));
+        assert!(monitor.pause_vm("host request"));
+        let decision = monitor.request_approval(ApprovalKind::FsWrite, "note", "note".into(), None);
+        assert_eq!(decision, ApprovalDecision::DenyOnce);
+        assert!(monitor.pause.is_paused());
+        assert!(monitor.resume_vm().is_some());
+        assert!(!monitor.pause.is_paused());
+    }
+
+    #[test]
+    fn controller_can_answer_as_soon_as_approval_is_announced() {
+        let controller = Arc::new(OnceLock::<std::sync::Weak<Monitor>>::new());
+        let responder = Arc::clone(&controller);
+        let cfg = MonitorConfig {
+            freeze_on_ask: true,
+            audit_callback: Some(Arc::new(move |event| {
+                if let AuditEvent::ApprovalRequired { approval_id, .. } = event {
+                    let monitor = responder.get().unwrap().upgrade().unwrap();
+                    assert!(monitor.resolve_approval(approval_id, ApprovalDecision::AllowOnce));
+                }
+            })),
+            ..MonitorConfig::default()
+        };
+        let monitor = Monitor::new(cfg, PauseController::new(Engine::default()));
+        controller.set(Arc::downgrade(&monitor)).unwrap();
+        let decision = monitor.request_approval(ApprovalKind::FsWrite, "note", "note".into(), None);
+        assert_eq!(decision, ApprovalDecision::AllowOnce);
+        assert!(monitor.pending_approvals().is_empty());
+        assert!(!monitor.pause.is_paused());
+    }
 
     #[test]
     fn sensitive_path_detection_catches_supply_chain_targets() {

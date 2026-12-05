@@ -10,24 +10,99 @@
 use crate::host::{Vm, VmConfig, VmSnapshot};
 use crate::kwtty::ExecOptions;
 use crate::monitor::AuditEvent;
+use cap_tempfile::cap_std::fs::{Dir, OpenOptions};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use wasmtime::{Result, format_err};
+use wasmtime::{Result, bail, format_err};
 
 const MAX_AUDIT_RING: usize = 200;
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+
+struct SnapshotStore {
+    path: PathBuf,
+    dir: Dir,
+}
+
+impl SnapshotStore {
+    fn open(path: &Path) -> Result<Self> {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(path)?;
+        let path = path.canonicalize()?;
+        let dir = Dir::open_ambient_dir(&path, cap_tempfile::ambient_authority())?;
+        Ok(Self { path, dir })
+    }
+
+    fn filename(name: &str) -> Result<&str> {
+        let stem = name.strip_suffix(".uksnap").unwrap_or("");
+        let device = stem.split('.').next().unwrap_or("").to_ascii_uppercase();
+        if stem.is_empty()
+            || name.len() > 200
+            || !stem.as_bytes()[0].is_ascii_alphanumeric()
+            || !stem
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            || matches!(device.as_str(), "CON" | "NUL" | "AUX" | "PRN")
+            || (device.len() == 4
+                && device.as_bytes()[3].is_ascii_digit()
+                && (device.starts_with("COM") || device.starts_with("LPT")))
+        {
+            bail!("expected a .uksnap filename within the MCP snapshot directory");
+        }
+        Ok(name)
+    }
+
+    fn save(&self, name: &str, snap: &VmSnapshot) -> Result<u64> {
+        let name = Self::filename(name)?;
+        let stage = cap_tempfile::tempdir_in(&self.dir)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        cap_tempfile::cap_std::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = stage.open_with("archive", &options)?;
+        snap.write_archive(&mut file)?;
+        let bytes = file.metadata()?.len();
+        drop(file);
+        // A hard link publishes a complete archive and fails atomically on collision.
+        stage.hard_link("archive", &self.dir, name)?;
+        Ok(bytes)
+    }
+
+    fn load(&self, name: &str) -> Result<VmSnapshot> {
+        let name = Self::filename(name)?;
+        if !self.dir.symlink_metadata(name)?.is_file() {
+            bail!("expected a regular snapshot file");
+        }
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        cap_tempfile::cap_std::fs::OpenOptionsExt::custom_flags(
+            &mut options,
+            libc::O_NONBLOCK | libc::O_NOFOLLOW,
+        );
+        let file = self.dir.open_with(name, &options)?;
+        if !file.metadata()?.is_file() {
+            bail!("expected a regular snapshot file");
+        }
+        VmSnapshot::read_archive(file.into_std())
+    }
+}
 
 struct McpState {
     base_cfg: VmConfig,
     vm: Option<Vm>,
     snapshots: HashMap<String, VmSnapshot>,
+    store: SnapshotStore,
     audit_ring: Arc<Mutex<VecDeque<Value>>>,
 }
 
 impl McpState {
-    fn new(mut cfg: VmConfig) -> Self {
+    fn new(mut cfg: VmConfig, store: SnapshotStore) -> Self {
         let audit_ring = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_AUDIT_RING)));
         let ring_cb = audit_ring.clone();
         let prev_cb = cfg.monitor.audit_callback.take();
@@ -48,13 +123,14 @@ impl McpState {
             base_cfg: cfg,
             vm: None,
             snapshots: HashMap::new(),
+            store,
             audit_ring,
         }
     }
 
     fn ensure_vm(&mut self) -> Result<&Vm> {
         if self.vm.is_none() {
-            let vm = Vm::boot(self.base_cfg.clone())?;
+            let vm = Vm::boot_for_mcp(self.base_cfg.clone(), &self.store.path)?;
             self.vm = Some(vm);
         }
         Ok(self.vm.as_ref().unwrap())
@@ -102,19 +178,19 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string", "description": "Snapshot name previously created by vm_snapshot" },
-                    "path": { "type": "string", "description": "Host destination file path (e.g. 'checkpoint.uksnap')" }
+                    "path": { "type": "string", "description": "New filename in the server's snapshot directory (e.g. 'checkpoint.uksnap'). Existing files are preserved." }
                 },
                 "required": ["name", "path"]
             }
         },
         {
             "name": "vm_load_snapshot",
-            "description": "Load a portable .uksnap file from disk into the server's named snapshot table so you can call vm_branch_exec on it.",
+            "description": "Load a portable .uksnap file for vm_branch_exec. Branches use the server's configured artifacts and mounts. Each saved workspace needs a corresponding :cow mount.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string", "description": "Name to register the loaded snapshot under" },
-                    "path": { "type": "string", "description": "Host .uksnap file path to load" }
+                    "path": { "type": "string", "description": "Filename in the server's snapshot directory (e.g. 'checkpoint.uksnap')" }
                 },
                 "required": ["name", "path"]
             }
@@ -257,8 +333,7 @@ fn call_tool(state: &mut McpState, name: &str, args: &Value) -> Result<Value> {
                 .snapshots
                 .get(snap_name)
                 .ok_or_else(|| format_err!("unknown snapshot {snap_name:?}"))?;
-            snap.save(path)?;
-            let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            let bytes = state.store.save(path, snap)?;
             Ok(json!({
                 "saved": true,
                 "snapshot": snap_name,
@@ -276,7 +351,7 @@ fn call_tool(state: &mut McpState, name: &str, args: &Value) -> Result<Value> {
                 .get("path")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| format_err!("missing required string argument 'path'"))?;
-            let snap = VmSnapshot::load(path)?;
+            let snap = state.store.load(path)?;
             let workspace_count = snap.workspaces.len();
             let has_disk = snap.disk.is_some();
             state.snapshots.insert(snap_name.clone(), snap);
@@ -311,7 +386,7 @@ fn call_tool(state: &mut McpState, name: &str, args: &Value) -> Result<Value> {
             if let Some(t) = args.get("timeout_ms").and_then(|v| v.as_u64()) {
                 opts.timeout_ms = Some(t);
             }
-            let branch = snap.boot_branch(None, None)?;
+            let branch = snap.boot_with_runtime_policy(&state.base_cfg, &state.store.path)?;
             let res = branch.exec(&opts)?;
             let diffs: Vec<Value> = branch
                 .diff_all_workspaces()
@@ -523,12 +598,23 @@ fn handle_request(state: &mut McpState, req: &Value) -> Option<Value> {
 
 /// Run the MCP JSON-RPC 2.0 server reading newline-delimited requests from `reader`
 /// and writing responses to `writer`. Shuts down the VM cleanly when `reader` reaches EOF.
-pub fn run_mcp_with_io<R: BufRead, W: Write>(
+pub fn run_mcp_with_io<R: BufRead, W: Write>(cfg: VmConfig, reader: R, writer: W) -> Result<()> {
+    run_mcp_with_store(cfg, None, reader, writer)
+}
+
+fn run_mcp_with_store<R: BufRead, W: Write>(
     cfg: VmConfig,
+    snapshot_dir: Option<PathBuf>,
     reader: R,
     mut writer: W,
 ) -> Result<()> {
-    let mut state = McpState::new(cfg);
+    let path = snapshot_dir.unwrap_or_else(|| {
+        cfg.cache_dir
+            .clone()
+            .unwrap_or_else(crate::cache::default_cache_dir)
+            .join("snapshots")
+    });
+    let mut state = McpState::new(cfg, SnapshotStore::open(&path)?);
     for line in reader.lines() {
         let line = match line {
             Ok(l) => l,
@@ -561,7 +647,51 @@ pub fn run_mcp_with_io<R: BufRead, W: Write>(
 
 /// Run the MCP server on process `stdin` / `stdout` (the standard MCP stdio transport).
 pub fn run_mcp_stdio(cfg: VmConfig) -> Result<()> {
+    run_mcp_stdio_in(cfg, None)
+}
+
+/// Run the stdio server with an operator-selected directory for portable snapshots.
+pub fn run_mcp_stdio_in(cfg: VmConfig, snapshot_dir: Option<PathBuf>) -> Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
-    run_mcp_with_io(cfg, stdin.lock(), stdout.lock())
+    run_mcp_with_store(cfg, snapshot_dir, stdin.lock(), stdout.lock())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_filenames_are_portable_single_components() {
+        assert!(SnapshotStore::filename("warm-01.test.uksnap").is_ok());
+        for name in [
+            "",
+            ".uksnap",
+            "../test.uksnap",
+            "/test.uksnap",
+            "a\\test.uksnap",
+            "a:b.uksnap",
+            "CON.uksnap",
+            "com1.test.uksnap",
+            "a.txt",
+        ] {
+            assert!(SnapshotStore::filename(name).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_reads_reject_links() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = SnapshotStore::open(&temp.path().join("snapshots"))?;
+        std::os::unix::fs::symlink("missing.uksnap", store.path.join("link.uksnap"))?;
+        assert!(
+            store
+                .load("link.uksnap")
+                .unwrap_err()
+                .to_string()
+                .contains("regular snapshot file")
+        );
+        Ok(())
+    }
 }

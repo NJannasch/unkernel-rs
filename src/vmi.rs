@@ -294,18 +294,33 @@ impl VmiTracker {
         None
     }
 
-    /// Hook called on every `wasm_switch_to(prev, next, is_new, prev_dead)`.
+    /// Record a task switch on the boot CPU.
     pub fn on_switch(&self, prev: i64, next: i64, prev_dead: i32, monitor: &Monitor) {
+        self.on_cpu_switch(0, prev, next, prev_dead, monitor)
+    }
+
+    pub(crate) fn on_cpu_switch(
+        &self,
+        cpu: usize,
+        prev: i64,
+        next: i64,
+        prev_dead: i32,
+        monitor: &Monitor,
+    ) {
         let prev_addr = prev as u64 as usize;
         let next_addr = next as u64 as usize;
-        self.current_task.store(next as u64, Ordering::Release);
+        // The SMP kernel dispatches host device requests on CPU 0. A switch
+        // on another CPU must not change the process sampled by those hooks.
+        if cpu == 0 {
+            self.current_task.store(next as u64, Ordering::Release);
+        }
 
         let mut events_to_emit: Vec<AuditEvent> = Vec::new();
         let calibrated = self.offsets.get().is_some();
 
         {
             let mut st = self.state.lock().unwrap();
-            if st.swapper_addr.is_none() && prev_addr != 0 {
+            if cpu == 0 && st.swapper_addr.is_none() && prev_addr != 0 {
                 st.swapper_addr = Some(prev_addr);
             }
             if prev_dead != 0 {
@@ -365,7 +380,7 @@ impl VmiTracker {
                     if let Some(info) = self.read_proc(addr)
                         && info.pid > 0
                     {
-                        if is_user_task(&info) {
+                        if cpu == 0 && is_user_task(&info) {
                             st.last_user_proc = Some(info.clone());
                         }
                         if emit_active {
@@ -416,7 +431,7 @@ impl VmiTracker {
         }
     }
 
-    /// Read the currently executing guest process (if calibrated).
+    /// Read the currently executing guest process on CPU 0 (if calibrated).
     pub fn current_proc(&self) -> Option<ProcInfo> {
         let addr = self.current_task.load(Ordering::Acquire) as usize;
         if addr == 0 {

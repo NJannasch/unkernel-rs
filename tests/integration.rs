@@ -20,6 +20,103 @@ fn test_vm_config() -> VmConfig {
 }
 
 #[test]
+fn smp_guest_runs_concurrent_jobs_with_jit() {
+    let vm = Vm::boot(VmConfig {
+        cpus: 4,
+        memory_mib: 256,
+        ..test_vm_config()
+    })
+    .expect("boot SMP guest");
+    let result = vm
+        .exec(&ExecOptions::shell(
+            r#"
+        set -e
+        nproc
+        cat /sys/devices/system/cpu/online
+        for i in 1 2 3 4; do
+            (seq "$((i * 1000))" | sort -nr | head -n 1 > /tmp/job-$i) &
+        done
+        wait
+        cat /tmp/job-*
+    "#,
+        ))
+        .expect("parallel guest jobs");
+    assert_eq!(result.exit_code, Some(0), "{}", result.stderr_lossy());
+    assert_eq!(result.stdout_lossy(), "4\n0-3\n1000\n2000\n3000\n4000\n");
+    assert_eq!(vm.timings().cpus, 4);
+    let jit = vm.jit_stats();
+    assert!(jit.compiled > 0);
+    assert_eq!(jit.failed, 0);
+    vm.shutdown();
+}
+
+#[test]
+fn cli_images_lists_configured_release_caches() {
+    let temp = TempDir::new().expect("cache fixture");
+    let cache = temp.path().join("local cache");
+    let upstream = temp.path().join("upstream cache");
+    let local_release = cache.join("v0.2.0");
+    let shared_release = upstream.join("v0.3.0");
+    std::fs::create_dir_all(&local_release).unwrap();
+    std::fs::create_dir_all(&shared_release).unwrap();
+    let alpine = local_release.join("alpine.erofs");
+    let debian = shared_release.join("debian.erofs");
+    std::fs::File::create(&alpine)
+        .unwrap()
+        .set_len(1 << 20)
+        .unwrap();
+    std::fs::write(&debian, b"image fixture").unwrap();
+    std::fs::write(local_release.join("unkernel.wasm"), b"kernel fixture").unwrap();
+    std::fs::write(cache.join("outside-release.erofs"), b"image fixture").unwrap();
+    std::fs::create_dir(local_release.join("directory.erofs")).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_unkernel-rs"))
+        .arg("images")
+        .env("UNKERNEL_RS_CACHE_DIR", &cache)
+        .env("UNKERNEL_CACHE_DIR", &upstream)
+        .output()
+        .expect("run images");
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let alpine_row = stdout
+        .lines()
+        .find(|line| line.starts_with("alpine.erofs "))
+        .expect("Alpine image row");
+    let columns: Vec<_> = alpine_row.split_whitespace().take(3).collect();
+    assert_eq!(columns, ["alpine.erofs", "v0.2.0", "1.0"]);
+    assert!(stdout.contains(&alpine.display().to_string()), "{stdout}");
+    assert!(stdout.contains(&debian.display().to_string()), "{stdout}");
+    assert!(!stdout.contains("unkernel.wasm"), "{stdout}");
+    assert!(!stdout.contains("outside-release.erofs"), "{stdout}");
+    assert!(!stdout.contains("directory.erofs"), "{stdout}");
+}
+
+#[test]
+fn cli_images_reports_a_missing_override_without_creating_it() {
+    let temp = TempDir::new().expect("cache fixture");
+    let existing = temp.path().join("v0.3.0");
+    std::fs::create_dir(&existing).unwrap();
+    std::fs::write(existing.join("alpine.erofs"), b"image fixture").unwrap();
+    let missing = temp.path().join("missing cache");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_unkernel-rs"))
+        .args(["images", "--cache-dir"])
+        .arg(&missing)
+        .env("UNKERNEL_RS_CACHE_DIR", temp.path())
+        .env(
+            "UNKERNEL_CACHE_DIR",
+            temp.path().join("missing upstream cache"),
+        )
+        .output()
+        .expect("run images with an override");
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains(&missing.display().to_string()), "{stdout}");
+    assert!(stdout.contains("No cached distro images found"), "{stdout}");
+    assert!(!missing.exists());
+}
+
+#[test]
 fn exec_stdout_stderr_stdin_env_cwd_exit_code() {
     let vm = Vm::boot(test_vm_config()).expect("boot VM");
 
@@ -280,6 +377,22 @@ fn persistent_disk_and_snapshot_cow() {
     assert_eq!(r3.exit_code, Some(0), "stderr: {}", r3.stderr_lossy());
     assert_eq!(r3.stdout_lossy(), "persisted-marker\nCOW_CLEAN\n");
     vm3.shutdown();
+}
+
+#[test]
+fn cli_reports_unavailable_port_forward() {
+    let occupied = TcpListener::bind("127.0.0.1:0").expect("reserve a local port");
+    let port = occupied.local_addr().unwrap().port();
+    let spec = format!("127.0.0.1:{port}:8080");
+    let output = Command::new(env!("CARGO_BIN_EXE_unkernel-rs"))
+        .args(["exec", "--offline", "--publish", &spec, "--", "true"])
+        .output()
+        .expect("run CLI");
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("bind failed"),
+        "{output:?}"
+    );
 }
 
 #[test]
@@ -985,18 +1098,27 @@ fn cow_workspace_diff_discard_and_commit() {
 
     // 3. Diff & staged file inspection from host
     let diff = vm.workspace_diff("/workspace").expect("cow diff");
-    assert!(diff.created.contains(&"new.txt".to_string()), "{diff:?}");
     assert!(
-        diff.created.contains(&"renamed.txt".to_string()),
+        diff.created.iter().any(|path| path == "new.txt"),
         "{diff:?}"
     );
     assert!(
-        diff.created.contains(&"sub/deep.txt".to_string()),
+        diff.created.iter().any(|path| path == "renamed.txt"),
+        "{diff:?}"
+    );
+    assert!(
+        diff.created.iter().any(|path| path == "sub/deep.txt"),
         "{diff:?}"
     );
     assert_eq!(diff.modified, vec!["edit.txt".to_string()]);
-    assert!(diff.deleted.contains(&"remove.txt".to_string()), "{diff:?}");
-    assert!(diff.deleted.contains(&"keep.txt".to_string()), "{diff:?}");
+    assert!(
+        diff.deleted.iter().any(|path| path == "remove.txt"),
+        "{diff:?}"
+    );
+    assert!(
+        diff.deleted.iter().any(|path| path == "keep.txt"),
+        "{diff:?}"
+    );
     assert_eq!(
         vm.read_workspace_file("/workspace", "edit.txt")
             .unwrap()
@@ -1164,10 +1286,10 @@ fn os_snapshot_and_counterfactual_branching() {
 
     let diff_a = branch_a.workspace_diff("/workspace").unwrap();
     let diff_b = branch_b.workspace_diff("/workspace").unwrap();
-    assert!(diff_a.created.contains(&"a.txt".to_string()));
-    assert!(!diff_a.created.contains(&"b.txt".to_string()));
-    assert!(diff_b.created.contains(&"b.txt".to_string()));
-    assert!(!diff_b.created.contains(&"a.txt".to_string()));
+    assert!(diff_a.created.iter().any(|path| path == "a.txt"));
+    assert!(!diff_a.created.iter().any(|path| path == "b.txt"));
+    assert!(diff_b.created.iter().any(|path| path == "b.txt"));
+    assert!(!diff_b.created.iter().any(|path| path == "a.txt"));
 
     branch_a.shutdown();
     branch_b.shutdown();
@@ -1546,6 +1668,8 @@ fn cli_mcp_stdio_exec_snapshot_branch_cow_and_inspect() {
     let mut child = Command::new(bin)
         .args([
             "mcp",
+            "--snapshot-dir",
+            dir.path().to_str().unwrap(),
             "--mount",
             &format!("{}:/work:cow", workspace.display()),
         ])
@@ -1641,6 +1765,39 @@ fn cli_mcp_stdio_exec_snapshot_branch_cow_and_inspect() {
     .unwrap();
     assert_eq!(snap_resp["result"]["isError"], false);
 
+    let snapshot_path = "s1.uksnap";
+    for (id, tool, name) in [
+        (9, "vm_save_snapshot", "s1"),
+        (10, "vm_load_snapshot", "restored"),
+    ] {
+        let response = rpc(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": tool,
+                    "arguments": { "name": name, "path": snapshot_path },
+                }
+            }),
+            true,
+        )
+        .unwrap();
+        assert_eq!(response["result"]["isError"], false, "{response}");
+    }
+
+    // Both names point at a complete snapshot. A second save cannot replace it.
+    let saved = std::fs::read(dir.path().join(snapshot_path)).unwrap();
+    let duplicate = rpc(serde_json::json!({
+        "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+        "params": {"name": "vm_save_snapshot", "arguments": {"name": "s1", "path": snapshot_path}}
+    }), true).unwrap();
+    assert_eq!(duplicate["result"]["isError"], true);
+    assert_eq!(
+        saved,
+        std::fs::read(dir.path().join(snapshot_path)).unwrap()
+    );
+
     let branch_resp = rpc(
         serde_json::json!({
             "jsonrpc": "2.0",
@@ -1649,7 +1806,7 @@ fn cli_mcp_stdio_exec_snapshot_branch_cow_and_inspect() {
             "params": {
                 "name": "vm_branch_exec",
                 "arguments": {
-                    "snapshot": "s1",
+                    "snapshot": "restored",
                     "command": "echo branch_only > /work/branch.txt && cat /work/out.txt"
                 }
             }
@@ -2083,9 +2240,11 @@ fn oci_image_import_runs_alpine_without_docker() {
     cfg.offline = false;
     cfg.image = Some("alpine:3.21".to_string());
 
-    let vm = Vm::boot(cfg).expect("boot VM with zero-daemon OCI image alpine:3.21");
+    let vm = Vm::boot(cfg.clone()).expect("boot VM with zero-daemon OCI image alpine:3.21");
     let res = vm
-        .exec(&ExecOptions::shell("cat /etc/os-release"))
+        .exec(&ExecOptions::shell(
+            "test -L /bin/sh && test -x /bin/busybox && ! test -x /etc/passwd && cat /etc/os-release",
+        ))
         .expect("exec inside OCI chroot");
     vm.shutdown();
 
@@ -2100,6 +2259,33 @@ fn oci_image_import_runs_alpine_without_docker() {
         out.contains("3.21"),
         "expected Alpine 3.21 from pulled OCI image, got: {out:?}"
     );
+    cfg.offline = true;
+    let offline = Vm::boot(cfg.clone()).expect("boot cached OCI image offline");
+    let result = offline
+        .exec(&ExecOptions::shell(
+            "readlink /bin/sh && cat /etc/alpine-release && echo from-image > /tmp/oci-note",
+        ))
+        .unwrap();
+    assert_eq!(result.exit_code, Some(0), "{}", result.stderr_lossy());
+    assert!(result.stdout_lossy().contains("busybox"));
+    assert!(result.stdout_lossy().contains("3.21"));
+    let temp = TempDir::new().unwrap();
+    let archive = temp.path().join("alpine.uksnap");
+    offline.snapshot().unwrap().save(&archive).unwrap();
+    offline.shutdown();
+    let branch = unkernel_rs::VmSnapshot::load_with_config(&archive, &cfg)
+        .unwrap()
+        .boot_branch(None, None)
+        .unwrap();
+    let result = branch
+        .exec(&ExecOptions::shell(
+            "test -L /bin/sh && cat /etc/alpine-release /tmp/oci-note",
+        ))
+        .unwrap();
+    assert_eq!(result.exit_code, Some(0), "{}", result.stderr_lossy());
+    assert!(result.stdout_lossy().contains("3.21"));
+    assert!(result.stdout_lossy().contains("from-image"));
+    branch.shutdown();
 }
 
 #[test]
@@ -2154,7 +2340,20 @@ fn vm_pool_acquires_warm_branch_in_under_50ms() {
 
 #[test]
 fn ram_snapshot_and_kw_resume_restores_tmpfs_state_and_file_roundtrip() {
-    let vm = Vm::boot(test_vm_config()).expect("boot VM for live RAM snapshot");
+    check_ram_snapshot_roundtrip(1);
+}
+
+#[test]
+fn ram_snapshot_resumes_all_secondary_cpus_after_file_roundtrip() {
+    check_ram_snapshot_roundtrip(4);
+}
+
+fn check_ram_snapshot_roundtrip(cpus: u32) {
+    let vm = Vm::boot(VmConfig {
+        cpus,
+        ..test_vm_config()
+    })
+    .expect("boot VM for live RAM snapshot");
     let w = vm
         .exec(&ExecOptions::shell("echo live-ram-42 > /tmp/ram_state.txt"))
         .expect("write tmpfs file");
@@ -2189,7 +2388,7 @@ fn ram_snapshot_and_kw_resume_restores_tmpfs_state_and_file_roundtrip() {
         .expect("restore VM via kw_resume");
     let restore_ms = t_res.elapsed().as_millis();
     let r = restored
-        .exec(&ExecOptions::shell("cat /tmp/ram_state.txt"))
+        .exec(&ExecOptions::shell("nproc && cat /tmp/ram_state.txt"))
         .expect("exec on kw_resume restored VM");
     restored.shutdown();
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -2203,7 +2402,7 @@ fn ram_snapshot_and_kw_resume_restores_tmpfs_state_and_file_roundtrip() {
         restore_ms
     );
     assert_eq!(r.exit_code, Some(0));
-    assert_eq!(r.stdout_lossy().trim(), "live-ram-42");
+    assert_eq!(r.stdout_lossy().trim(), format!("{cpus}\nlive-ram-42"));
 }
 
 #[test]
@@ -2284,7 +2483,8 @@ fn vsock_listen_accepts_guest_connection() {
 
 #[test]
 fn tcp_console_bridges_guest_console_io() {
-    use std::io::Read;
+    use std::io::ErrorKind;
+
     let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = probe.local_addr().unwrap().port();
     drop(probe);
@@ -2296,24 +2496,41 @@ fn tcp_console_bridges_guest_console_io() {
     let mut client =
         std::net::TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect to tcp_console");
     client
-        .set_read_timeout(Some(Duration::from_secs(3)))
+        .set_read_timeout(Some(Duration::from_millis(200)))
         .unwrap();
-    // Give the accept loop a brief moment to register the writer
-    std::thread::sleep(Duration::from_millis(80));
-
-    let mut cmd = ExecOptions::shell("echo TCP_CON_OK > /dev/console");
-    cmd.user = Some("root".to_string());
-    let res = vm.exec(&cmd).expect("write to /dev/console");
-    assert_eq!(res.exit_code, Some(0));
+    let write_console = |marker: &str| {
+        let mut cmd = ExecOptions::shell(format!("echo {marker} > /dev/console"));
+        cmd.user = Some("root".to_string());
+        cmd.timeout_ms = Some(10_000);
+        let res = vm.exec(&cmd).expect("write to /dev/console");
+        assert_eq!(res.exit_code, Some(0), "{}", res.stderr_lossy());
+    };
 
     let mut buf = [0u8; 512];
     let mut got = String::new();
-    let dl = std::time::Instant::now() + Duration::from_secs(2);
-    while std::time::Instant::now() < dl && !got.contains("TCP_CON_OK") {
+    let mut ready = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && !got.contains("TCP_CON_OK") {
+        if !ready {
+            write_console("TCP_CON_READY");
+        }
         match client.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => got.push_str(&String::from_utf8_lossy(&buf[..n])),
-            Err(_) => break,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => panic!("read TCP console: {error}"),
+        }
+        // Send the payload once, after receiving proof that the client is registered.
+        if !ready && got.contains("TCP_CON_READY") {
+            ready = true;
+            write_console("TCP_CON_OK");
         }
     }
     drop(client);
@@ -2321,6 +2538,6 @@ fn tcp_console_bridges_guest_console_io() {
 
     assert!(
         got.contains("TCP_CON_OK"),
-        "expected TCP_CON_OK on tcp_console, got: {got:?}"
+        "expected TCP_CON_OK on tcp_console (ready={ready}), got: {got:?}"
     );
 }

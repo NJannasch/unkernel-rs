@@ -1,6 +1,7 @@
 //! Host virtio-vsock transport (`wasm_driver_vsock_*`) and blocking stream API for `kwtty`
 //! (`exec`/PTY) and `9P2000.L` mounts.
 
+use crate::limits::{FrameQueue, Workers};
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::sync::{Arc, Condvar, Mutex};
@@ -144,7 +145,7 @@ struct HostState {
     probed: bool,
     closed: bool,
     next_port: u32,
-    to_guest: VecDeque<Vec<u8>>,
+    to_guest: FrameQueue,
     conns: HashMap<(u32, u32), Arc<ConnHandle>>,
     listeners: HashMap<u32, ListenerHandler>,
 }
@@ -152,19 +153,21 @@ struct HostState {
 /// Host-side virtio-vsock multiplexer bridged to `wasm_driver_vsock_*`.
 pub struct VsockHost {
     state: Mutex<HostState>,
+    handlers: Arc<Workers>,
     raise_irq: RaiseIrqFn,
 }
 
 impl VsockHost {
     pub fn new(raise_irq: RaiseIrqFn) -> Arc<Self> {
         Arc::new(Self {
+            handlers: Arc::default(),
             state: Mutex::new(HostState {
                 guest_cid: VSOCK_GUEST_CID,
                 max_payload: 16384,
                 probed: false,
                 closed: false,
                 next_port: FIRST_HOST_PORT,
-                to_guest: VecDeque::new(),
+                to_guest: FrameQueue::default(),
                 conns: HashMap::new(),
                 listeners: HashMap::new(),
             }),
@@ -259,6 +262,10 @@ impl VsockHost {
             return 0;
         };
 
+        let Some(permit) = self.handlers.acquire(32) else {
+            self.send_rst(h.src_cid, h.dst_port, h.src_port, h.pkt_type);
+            return 0;
+        };
         let conn = Arc::new(ConnHandle::new(
             h.dst_port,
             h.src_port,
@@ -271,21 +278,28 @@ impl VsockHost {
         }
         {
             let mut st = self.state.lock().unwrap();
-            if st.closed {
+            if st.closed || st.conns.len() >= 128 || st.conns.contains_key(&key) {
+                drop(st);
+                self.send_rst(h.src_cid, h.dst_port, h.src_port, h.pkt_type);
                 return 0;
             }
             st.conns.insert(key, conn.clone());
         }
-        self.send_conn_packet(&conn, OP_RESPONSE, 0, &[]);
+        if !self.send_conn_packet(&conn, OP_RESPONSE, 0, &[]) {
+            return 0;
+        }
 
-        let stream = VsockStream {
-            host: self.clone(),
-            conn,
-        };
-        std::thread::Builder::new()
+        let stream = VsockStream::new(self.clone(), conn.clone());
+        if std::thread::Builder::new()
             .name(format!("vsock-accept-{}", h.dst_port))
-            .spawn(move || handler(stream))
-            .ok();
+            .spawn(move || {
+                let _permit = permit;
+                handler(stream);
+            })
+            .is_err()
+        {
+            self.reset_conn(&conn);
+        }
         0
     }
 
@@ -314,6 +328,9 @@ impl VsockHost {
                     io::ErrorKind::ConnectionAborted,
                     "vsock closed",
                 ));
+            }
+            if st.conns.len() >= 128 {
+                return Err(io::Error::other("vsock connection limit reached"));
             }
             let mut local = st.next_port;
             while st.listeners.contains_key(&local) || st.conns.contains_key(&(local, remote_port))
@@ -353,10 +370,7 @@ impl VsockHost {
         }
         if c.state == ConnState::Established {
             drop(c);
-            Ok(VsockStream {
-                host: self.clone(),
-                conn,
-            })
+            Ok(VsockStream::new(self.clone(), conn))
         } else {
             let kind = c.error.unwrap_or(io::ErrorKind::ConnectionRefused);
             Err(io::Error::new(
@@ -383,15 +397,15 @@ impl VsockHost {
         }
     }
 
-    fn queue_to_guest(&self, pkt: Vec<u8>) {
+    fn queue_to_guest(&self, pkt: Vec<u8>) -> bool {
         {
             let mut st = self.state.lock().unwrap();
-            if st.closed {
-                return;
+            if st.closed || !st.to_guest.push(pkt) {
+                return false;
             }
-            st.to_guest.push_back(pkt);
         }
         (self.raise_irq)();
+        true
     }
 
     fn send_rst(&self, dst_cid: u64, src_port: u32, dst_port: u32, pkt_type: u16) {
@@ -410,7 +424,7 @@ impl VsockHost {
         self.queue_to_guest(hdr.encode(&[]));
     }
 
-    fn send_conn_packet(&self, conn: &ConnHandle, op: u16, flags: u32, payload: &[u8]) {
+    fn send_conn_packet(&self, conn: &ConnHandle, op: u16, flags: u32, payload: &[u8]) -> bool {
         let fwd_cnt = {
             let mut c = conn.inner.lock().unwrap();
             c.sent_fwd = c.fwd_cnt;
@@ -429,7 +443,11 @@ impl VsockHost {
             buf_alloc: DEFAULT_BUF_ALLOC,
             fwd_cnt,
         };
-        self.queue_to_guest(hdr.encode(payload));
+        let queued = self.queue_to_guest(hdr.encode(payload));
+        if !queued && op != OP_RST {
+            self.reset_conn(conn);
+        }
+        queued
     }
 
     fn forget(&self, conn: &ConnHandle) {
@@ -476,6 +494,11 @@ impl VsockHost {
                 }
                 OP_RW => {
                     if c.state == ConnState::Established && !payload.is_empty() {
+                        if payload.len() > DEFAULT_BUF_ALLOC as usize - c.rx_buf.len() {
+                            drop(c);
+                            self.reset_conn(conn);
+                            return;
+                        }
                         c.rx_cnt = c.rx_cnt.wrapping_add(payload.len() as u32);
                         c.rx_buf.extend(payload);
                     }
@@ -530,19 +553,49 @@ impl VsockHost {
 /// Blocking bidirectional stream over a guest-host virtio-vsock connection.
 #[derive(Clone)]
 pub struct VsockStream {
+    lease: Arc<StreamLease>,
+}
+
+struct StreamLease {
     host: Arc<VsockHost>,
     conn: Arc<ConnHandle>,
 }
 
+impl Drop for StreamLease {
+    fn drop(&mut self) {
+        self.host.reset_conn(&self.conn);
+    }
+}
+
+fn remaining_time(
+    deadline: Option<Instant>,
+    message: &'static str,
+) -> io::Result<Option<Duration>> {
+    let Some(deadline) = deadline else {
+        return Ok(None);
+    };
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|wait| !wait.is_zero())
+        .map(Some)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, message))
+}
+
 impl VsockStream {
+    fn new(host: Arc<VsockHost>, conn: Arc<ConnHandle>) -> Self {
+        Self {
+            lease: Arc::new(StreamLease { host, conn }),
+        }
+    }
     /// Read available bytes (blocking until >= 1 byte, EOF `Ok(0)`, or error).
     pub fn read_chunk(&self, buf: &mut [u8], deadline: Option<Instant>) -> io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
         }
         let (n, need_credit_update) = {
-            let mut c = self.conn.inner.lock().unwrap();
+            let mut c = self.lease.conn.inner.lock().unwrap();
             loop {
+                let remaining = remaining_time(deadline, "vsock read timed out")?;
                 if !c.rx_buf.is_empty() {
                     let take = buf.len().min(c.rx_buf.len());
                     for dst in buf.iter_mut().take(take) {
@@ -564,25 +617,19 @@ impl VsockStream {
                     }
                     return Ok(0);
                 }
-                if let Some(dl) = deadline {
-                    let now = Instant::now();
-                    if now >= dl {
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "vsock read timed out",
-                        ));
-                    }
-                    let (g, _) = self.conn.cv.wait_timeout(c, dl - now).unwrap();
+                if let Some(wait) = remaining {
+                    let (g, _) = self.lease.conn.cv.wait_timeout(c, wait).unwrap();
                     c = g;
                 } else {
-                    c = self.conn.cv.wait(c).unwrap();
+                    c = self.lease.conn.cv.wait(c).unwrap();
                 }
             }
         };
 
         if need_credit_update {
-            self.host
-                .send_conn_packet(&self.conn, OP_CREDIT_UPDATE, 0, &[]);
+            self.lease
+                .host
+                .send_conn_packet(&self.lease.conn, OP_CREDIT_UPDATE, 0, &[]);
         }
         Ok(n)
     }
@@ -608,12 +655,13 @@ impl VsockStream {
 
     /// Write all of `data` respecting peer credit flow control and `max_payload`.
     pub fn write_all_deadline(&self, mut data: &[u8], deadline: Option<Instant>) -> io::Result<()> {
-        let max_payload = self.host.state.lock().unwrap().max_payload;
+        let max_payload = self.lease.host.state.lock().unwrap().max_payload;
         while !data.is_empty() {
             let chunk_len = {
-                let mut c = self.conn.inner.lock().unwrap();
+                let mut c = self.lease.conn.inner.lock().unwrap();
                 let mut asked_credit = false;
                 loop {
+                    let remaining = remaining_time(deadline, "vsock write timed out")?;
                     if c.state == ConnState::Closed {
                         return Err(io::Error::new(
                             c.error.unwrap_or(io::ErrorKind::BrokenPipe),
@@ -635,32 +683,31 @@ impl VsockStream {
                     if !asked_credit {
                         asked_credit = true;
                         drop(c);
-                        self.host
-                            .send_conn_packet(&self.conn, OP_CREDIT_REQUEST, 0, &[]);
-                        c = self.conn.inner.lock().unwrap();
+                        self.lease.host.send_conn_packet(
+                            &self.lease.conn,
+                            OP_CREDIT_REQUEST,
+                            0,
+                            &[],
+                        );
+                        c = self.lease.conn.inner.lock().unwrap();
                         continue;
                     }
-                    let wait = if let Some(dl) = deadline {
-                        let now = Instant::now();
-                        if now >= dl {
-                            return Err(io::Error::new(
-                                io::ErrorKind::TimedOut,
-                                "vsock write timed out",
-                            ));
-                        }
-                        (dl - now).min(Duration::from_millis(200))
-                    } else {
-                        Duration::from_millis(200)
-                    };
-                    let (g, res) = self.conn.cv.wait_timeout(c, wait).unwrap();
+                    let interval = Duration::from_millis(200);
+                    let wait = remaining.unwrap_or(interval).min(interval);
+                    let (g, res) = self.lease.conn.cv.wait_timeout(c, wait).unwrap();
                     c = g;
                     if res.timed_out() {
                         asked_credit = false;
                     }
                 }
             };
-            self.host
-                .send_conn_packet(&self.conn, OP_RW, 0, &data[..chunk_len]);
+            if !self
+                .lease
+                .host
+                .send_conn_packet(&self.lease.conn, OP_RW, 0, &data[..chunk_len])
+            {
+                return Err(io::Error::other("vsock transmit queue is full or closed"));
+            }
             data = &data[chunk_len..];
         }
         Ok(())
@@ -668,7 +715,7 @@ impl VsockStream {
 
     pub fn shutdown_write(&self) {
         let should_send = {
-            let mut c = self.conn.inner.lock().unwrap();
+            let mut c = self.lease.conn.inner.lock().unwrap();
             if c.state != ConnState::Established || (c.shut_sent & SHUTDOWN_SEND) != 0 {
                 None
             } else {
@@ -677,32 +724,37 @@ impl VsockStream {
             }
         };
         if let Some(flags) = should_send {
-            self.host
-                .send_conn_packet(&self.conn, OP_SHUTDOWN, flags, &[]);
+            self.lease
+                .host
+                .send_conn_packet(&self.lease.conn, OP_SHUTDOWN, flags, &[]);
         }
     }
 
     pub fn close(&self) {
         let send_shut = {
-            let mut c = self.conn.inner.lock().unwrap();
+            let mut c = self.lease.conn.inner.lock().unwrap();
             if c.state == ConnState::Closed {
                 false
             } else {
                 c.shut_sent = SHUTDOWN_RCV | SHUTDOWN_SEND;
                 c.state = ConnState::Closed;
-                self.conn.cv.notify_all();
+                self.lease.conn.cv.notify_all();
                 true
             }
         };
         if send_shut {
-            self.host.forget(&self.conn);
-            self.host
-                .send_conn_packet(&self.conn, OP_SHUTDOWN, SHUTDOWN_RCV | SHUTDOWN_SEND, &[]);
+            self.lease.host.forget(&self.lease.conn);
+            self.lease.host.send_conn_packet(
+                &self.lease.conn,
+                OP_SHUTDOWN,
+                SHUTDOWN_RCV | SHUTDOWN_SEND,
+                &[],
+            );
         }
     }
 
     pub fn reset(&self) {
-        self.host.reset_conn(&self.conn);
+        self.lease.host.reset_conn(&self.lease.conn);
     }
 
     /// Read up to `buf.len()` bytes from this vsock stream with an optional deadline.
@@ -737,11 +789,14 @@ pub struct VsockListener {
 
 impl VsockListener {
     pub fn bind(host: &Arc<VsockHost>, port: u32) -> Self {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let tx = Mutex::new(tx);
+        let (tx, rx) = std::sync::mpsc::sync_channel(16);
         host.listen(port, move |stream| {
-            if let Ok(guard) = tx.lock() {
-                let _ = guard.send(stream);
+            if let Err(
+                std::sync::mpsc::TrySendError::Full(stream)
+                | std::sync::mpsc::TrySendError::Disconnected(stream),
+            ) = tx.try_send(stream)
+            {
+                stream.reset();
             }
         });
         Self {
@@ -771,5 +826,122 @@ impl VsockListener {
 impl Drop for VsockListener {
     fn drop(&mut self) {
         self.host.unlisten(self.port);
+        for stream in self.rx.try_iter() {
+            stream.reset();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_the_last_stream_releases_the_connection() {
+        let host = VsockHost::new(Arc::new(|| {}));
+        let conn = Arc::new(ConnHandle::new(1, 2, ConnState::Established));
+        host.state
+            .lock()
+            .unwrap()
+            .conns
+            .insert((1, 2), conn.clone());
+        let stream = VsockStream::new(host.clone(), conn);
+        let clone = stream.clone();
+        drop(stream);
+        assert_eq!(host.state.lock().unwrap().conns.len(), 1);
+        drop(clone);
+        assert!(host.state.lock().unwrap().conns.is_empty());
+    }
+
+    #[test]
+    fn ready_vsock_io_respects_expired_deadlines() {
+        let host = VsockHost::new(Arc::new(|| {}));
+        let conn = Arc::new(ConnHandle::new(4000, 1022, ConnState::Established));
+        {
+            let mut state = conn.inner.lock().unwrap();
+            state.rx_buf.push_back(1);
+            state.peer_buf_alloc = 1;
+        }
+        let stream = VsockStream::new(host, conn);
+        let deadline = Some(Instant::now());
+        assert_eq!(
+            stream.read_chunk(&mut [0], deadline).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert_eq!(
+            stream
+                .write_all_deadline(&[1], deadline)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
+
+    mod properties {
+        use super::*;
+        use hegel::{TestCase, generators as gs};
+
+        #[hegel::test(test_cases = 128)]
+        fn stream_packets_preserve_header_fields_and_payload(tc: TestCase) {
+            let from_host = tc.draw(gs::booleans());
+            let data_frame = tc.draw(gs::booleans());
+            let (src_cid, dst_cid) = if from_host {
+                (VSOCK_HOST_CID, VSOCK_GUEST_CID)
+            } else {
+                (VSOCK_GUEST_CID, VSOCK_HOST_CID)
+            };
+            let (op, flags, payload) = if data_frame {
+                (OP_RW, 0, tc.draw(gs::binary().min_size(1).max_size(512)))
+            } else {
+                let flags = tc.draw(
+                    gs::integers::<u32>()
+                        .min_value(SHUTDOWN_RCV)
+                        .max_value(SHUTDOWN_RCV | SHUTDOWN_SEND),
+                );
+                (OP_SHUTDOWN, flags, Vec::new())
+            };
+            let header = VsockHeader {
+                src_cid,
+                dst_cid,
+                src_port: tc.draw(gs::integers::<u32>().min_value(1)),
+                dst_port: tc.draw(gs::integers::<u32>().min_value(1)),
+                len: 0,
+                pkt_type: TYPE_STREAM,
+                op,
+                flags,
+                buf_alloc: tc.draw(gs::integers::<u32>()),
+                fwd_cnt: tc.draw(gs::integers::<u32>()),
+            };
+            let wire = header.encode(&payload);
+            assert_eq!(wire.len(), VSOCK_HEADER_SIZE + payload.len());
+            assert_eq!(&wire[16..20], &header.src_port.to_le_bytes());
+            assert_eq!(&wire[24..28], &(payload.len() as u32).to_le_bytes());
+            assert_eq!(&wire[VSOCK_HEADER_SIZE..], payload);
+
+            let decoded = VsockHeader::decode(&wire).unwrap();
+            assert_eq!(
+                (
+                    decoded.src_cid,
+                    decoded.dst_cid,
+                    decoded.src_port,
+                    decoded.dst_port
+                ),
+                (
+                    header.src_cid,
+                    header.dst_cid,
+                    header.src_port,
+                    header.dst_port
+                )
+            );
+            assert_eq!(decoded.len as usize, payload.len());
+            assert_eq!(
+                (decoded.pkt_type, decoded.op, decoded.flags),
+                (TYPE_STREAM, op, flags)
+            );
+            assert_eq!(
+                (decoded.buf_alloc, decoded.fwd_cnt),
+                (header.buf_alloc, header.fwd_cnt)
+            );
+        }
     }
 }

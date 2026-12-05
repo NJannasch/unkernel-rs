@@ -6,14 +6,21 @@ on:
       - "v*"
   workflow_dispatch:
 
-permissions:
-  contents: write
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions: {}
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   build:
+    permissions:
+      contents: read
+    env:
+      TARGET: ${{ matrix.target }}
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -29,26 +36,27 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: release-${{ matrix.target }}
       - name: Run unit tests
-        run: cargo test --release --locked --lib --target ${{ matrix.target }}
+        shell: bash
+        run: cargo test --release --locked --lib --target "$TARGET"
       - name: Build release binary
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        shell: bash
+        run: cargo build --release --locked --target "$TARGET"
       - name: Package archive & checksum (Unix)
         if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
-          STAGE="unkernel-rs-${TAG}-${{ matrix.target }}"
+          STAGE="unkernel-rs-${TAG}-${TARGET}"
           mkdir -p "${STAGE}"
-          cp "target/${{ matrix.target }}/release/unkernel-rs" "${STAGE}/"
+          cp "target/${TARGET}/release/unkernel-rs" "${STAGE}/"
           cp README.md LICENSE-MIT LICENSE-APACHE "${STAGE}/"
           tar -czf "${STAGE}.tar.gz" "${STAGE}"
           if command -v sha256sum >/dev/null 2>&1; then
@@ -62,16 +70,16 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $Tag = $env:GITHUB_REF_NAME
-          $Stage = "unkernel-rs-$Tag-${{ matrix.target }}"
+          $Stage = "unkernel-rs-$Tag-$env:TARGET"
           New-Item -ItemType Directory -Force -Path $Stage | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/unkernel-rs.exe" "$Stage/"
+          Copy-Item "target/$env:TARGET/release/unkernel-rs.exe" "$Stage/"
           Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE "$Stage/"
           $Zip = "$Stage.zip"
           Compress-Archive -Path $Stage -DestinationPath $Zip -Force
           $Hash = (Get-FileHash $Zip -Algorithm SHA256).Hash.ToLowerInvariant()
           "$Hash  $Zip" | Out-File -FilePath "$Zip.sha256" -Encoding ascii -NoNewline
           "`n" | Out-File -FilePath "$Zip.sha256" -Encoding ascii -Append -NoNewline
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-${{ matrix.target }}
           path: |
@@ -80,12 +88,14 @@ jobs:
             unkernel-rs-*.sha256
 
   publish:
+    permissions:
+      contents: write # Create the tagged GitHub Release and upload its artifacts.
     name: Publish GitHub Release
     needs: build
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
           merge-multiple: true
@@ -93,9 +103,8 @@ jobs:
         shell: bash
         run: |
           cd dist
-          cat *.sha256 | sort -k2 > SHA256SUMS.txt
-          rm -f *.sha256
-      - uses: softprops/action-gh-release@v2
+          sort -k2 ./*.sha256 > SHA256SUMS.txt
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           generate_release_notes: true
           files: |

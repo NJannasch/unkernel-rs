@@ -5,6 +5,16 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use wasmtime::{Result, bail, format_err};
 
+const MAX_MODULE_BYTES: usize = 128 << 20;
+const MAX_RECORDS: usize = 1 << 20;
+
+fn end_at(start: usize, len: usize, end: usize) -> Result<usize> {
+    start
+        .checked_add(len)
+        .filter(|&n| n <= end)
+        .ok_or_else(|| format_err!("truncated kernel record"))
+}
+
 const BUNDLE_PREFIX: &str = "unkernel.";
 
 /// Parsed metadata and unpacked SMP Wasm module extracted from an `unkernel.wasm` bundle.
@@ -25,7 +35,7 @@ struct Section {
 }
 
 fn parse_sections(wasm: &[u8]) -> Result<Vec<Section>> {
-    if wasm.len() < 8 || &wasm[0..4] != b"\0asm" {
+    if wasm.len() > 256 << 20 || wasm.len() < 8 || &wasm[0..4] != b"\0asm" {
         bail!("invalid wasm header");
     }
     let mut p = 8usize;
@@ -41,6 +51,9 @@ fn parse_sections(wasm: &[u8]) -> Result<Vec<Section>> {
         if end > wasm.len() {
             bail!("truncated wasm section {id}");
         }
+        if out.len() >= 65536 {
+            bail!("too many Wasm sections");
+        }
         out.push(Section {
             id,
             start,
@@ -53,24 +66,7 @@ fn parse_sections(wasm: &[u8]) -> Result<Vec<Section>> {
 }
 
 fn read_uleb_slice(buf: &[u8], p: &mut usize) -> Result<usize> {
-    let mut v = 0u64;
-    let mut shift = 0u32;
-    loop {
-        if *p >= buf.len() {
-            bail!("truncated uleb128");
-        }
-        let b = buf[*p];
-        *p += 1;
-        v |= ((b & 0x7f) as u64) << shift;
-        if (b & 0x80) == 0 {
-            break;
-        }
-        shift += 7;
-        if shift >= 64 {
-            bail!("uleb128 overflow");
-        }
-    }
-    Ok(v as usize)
+    Ok(usize::try_from(read_uleb_u64(buf, p)?)?)
 }
 
 fn read_uleb_u64(buf: &[u8], p: &mut usize) -> Result<u64> {
@@ -82,6 +78,9 @@ fn read_uleb_u64(buf: &[u8], p: &mut usize) -> Result<u64> {
         }
         let b = buf[*p];
         *p += 1;
+        if shift == 63 && b > 1 {
+            bail!("uleb128 overflow");
+        }
         v |= ((b & 0x7f) as u64) << shift;
         if (b & 0x80) == 0 {
             break;
@@ -148,7 +147,7 @@ fn write_sleb(out: &mut Vec<u8>, mut v: i128) {
 fn parse_custom_name(wasm: &[u8], payload: usize, end: usize) -> Result<(&str, usize)> {
     let mut p = payload;
     let len = read_uleb_slice(wasm, &mut p)?;
-    if p + len > end {
+    if len > end.saturating_sub(p) || p > end {
         bail!("kernel bundle: bad custom section name");
     }
     let name = std::str::from_utf8(&wasm[p..p + len])
@@ -185,15 +184,23 @@ impl<'a> Reader<'a> {
 
     fn zig(&mut self) -> Result<i64> {
         let v = self.uleb()?;
-        if (v & 1) != 0 {
-            Ok(-(((v >> 1) as i64) + 1))
-        } else {
-            Ok((v >> 1) as i64)
+        Ok(((v >> 1) as i64) ^ -((v & 1) as i64))
+    }
+
+    fn length(&mut self) -> Result<usize> {
+        Ok(usize::try_from(self.uleb()?)?)
+    }
+
+    fn count(&mut self, width: usize) -> Result<usize> {
+        let n = self.length()?;
+        if n > MAX_RECORDS || n > (self.u8.len() - self.p) / width {
+            bail!("invalid kernel record count");
         }
+        Ok(n)
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        if self.p + n > self.u8.len() {
+        if n > self.u8.len() - self.p {
             bail!("kernel patch: truncated");
         }
         let s = &self.u8[self.p..self.p + n];
@@ -211,27 +218,39 @@ struct Remap {
 
 fn decode_remap(r: &mut Reader<'_>) -> Result<Remap> {
     let mut read_map = || -> Result<Vec<i32>> {
-        let n = r.uleb()? as usize;
-        let mut m = Vec::with_capacity(n);
+        let n = r.count(1)?;
+        let mut m = Vec::new();
+        m.try_reserve_exact(n)?;
         let mut prev: i64 = -1;
         for _ in 0..n {
-            prev = prev + 1 + r.zig()?;
-            m.push(prev as i32);
+            let delta = r.zig()?;
+            prev = (prev + 1)
+                .checked_add(delta)
+                .ok_or_else(|| format_err!("remap index overflow"))?;
+            m.push(i32::try_from(prev)?);
         }
         Ok(m)
     };
     let funcs = read_map()?;
     let globals = read_map()?;
     let types = read_map()?;
-    let nd = r.uleb()? as usize;
-    let mut data = Vec::with_capacity(nd);
+    let nd = r.count(3)?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(nd)?;
     let mut at: i64 = 0;
     for _ in 0..nd {
-        at += r.uleb()? as i64;
+        at = at
+            .checked_add(i64::try_from(r.uleb()?)?)
+            .ok_or_else(|| format_err!("remap range overflow"))?;
         let start = at;
-        at += r.uleb()? as i64;
+        at = at
+            .checked_add(i64::try_from(r.uleb()?)?)
+            .ok_or_else(|| format_err!("remap range overflow"))?;
         let end = at;
         let delta = r.zig()?;
+        if start.checked_add(delta).is_none() || end.checked_add(delta).is_none() {
+            bail!("remap delta overflow");
+        }
         data.push((start, end, delta));
     }
     Ok(Remap {
@@ -274,6 +293,7 @@ fn walk_body<F>(w: &[u8], mut p: usize, end: usize, mut imm: F) -> Result<()>
 where
     F: FnMut(ImmKind, i128, usize, usize),
 {
+    let w = &w[..end];
     let nl = read_uleb_slice(w, &mut p)?;
     for _ in 0..nl {
         let _ = read_uleb_slice(w, &mut p)?;
@@ -295,7 +315,9 @@ where
         }
         match op {
             2..=4 => {
-                let b = w[p];
+                let b = *w
+                    .get(p)
+                    .ok_or_else(|| format_err!("truncated block type"))?;
                 if b == 64 || (111..=127).contains(&b) {
                     p += 1;
                 } else {
@@ -326,7 +348,7 @@ where
             }
             28 => {
                 let n = read_uleb_slice(w, &mut p)?;
-                p += n;
+                p = end_at(p, n, end)?;
             }
             35 | 36 => {
                 let s = p;
@@ -385,6 +407,9 @@ where
             _ => bail!("kremap: unknown opcode 0x{op:02x} at {}", p - 1),
         }
     }
+    if p != end {
+        bail!("truncated function body");
+    }
     Ok(())
 }
 
@@ -410,7 +435,10 @@ fn apply_remap(base: &[u8], m: &Remap) -> Result<Vec<u8>> {
     for _ in 0..n {
         let size = read_uleb_slice(base, &mut p)?;
         let start = p;
-        let end = p + size;
+        if size > 4 << 20 {
+            bail!("function exceeds remap limit");
+        }
+        let end = end_at(p, size, code.end)?;
         fn_buf.clear();
         let mut last = start;
 
@@ -447,6 +475,7 @@ fn apply_remap(base: &[u8], m: &Remap) -> Result<Vec<u8>> {
 
         fn_buf.extend_from_slice(&base[last..end]);
         write_uleb(&mut body, fn_buf.len() as u64);
+        end_at(body.len(), fn_buf.len(), MAX_MODULE_BYTES)?;
         body.extend_from_slice(&fn_buf);
         p = end;
     }
@@ -468,8 +497,11 @@ fn apply_kernel_patch(base: &[u8], patch: &[u8], verify: bool) -> Result<Vec<u8>
         bail!("kernel patch: not a KWP1 patch");
     }
     let remap_flag = (r.uleb()? & 1) != 0;
-    let base_len = r.uleb()? as usize;
-    let target_len = r.uleb()? as usize;
+    let base_len = r.length()?;
+    let target_len = r.length()?;
+    if target_len > MAX_MODULE_BYTES || base_len > MAX_MODULE_BYTES {
+        bail!("kernel module exceeds size limit");
+    }
     let base_sha256 = r.take(32)?;
     let target_sha256 = r.take(32)?;
 
@@ -496,25 +528,34 @@ fn apply_kernel_patch(base: &[u8], patch: &[u8], verify: bool) -> Result<Vec<u8>
         base
     };
 
-    let n = r.uleb()? as usize;
-    let mut ctrl = Vec::with_capacity(n);
+    let n = r.count(3)?;
+    let mut ctrl = Vec::new();
+    ctrl.try_reserve_exact(n)?;
+    let mut produced = 0;
     let mut add_total = 0usize;
     for _ in 0..n {
-        let add = r.uleb()? as usize;
-        let copy = r.uleb()? as usize;
+        let add = r.length()?;
+        let copy = r.length()?;
         let seek = r.zig()?;
         add_total = add_total
             .checked_add(add)
             .ok_or_else(|| format_err!("add_total overflow"))?;
+        produced = end_at(end_at(produced, add, target_len)?, copy, target_len)?;
         ctrl.push((add, copy, seek));
     }
 
-    let mut diff = vec![0u8; add_total];
+    if produced != target_len {
+        bail!("kernel control lengths do not match target");
+    }
+    let mut diff = Vec::new();
+    diff.try_reserve_exact(add_total)?;
+    diff.resize(add_total, 0u8);
     let mut i = 0usize;
     while i < add_total {
-        i += r.uleb()? as usize;
-        let lit = r.uleb()? as usize;
-        if i + lit > add_total {
+        let previous = i;
+        i = end_at(i, r.length()?, add_total)?;
+        let lit = r.length()?;
+        if lit > add_total - i || (previous == i && lit == 0) {
             bail!("kernel patch: corrupt difference bytes");
         }
         diff[i..i + lit].copy_from_slice(r.take(lit)?);
@@ -522,7 +563,12 @@ fn apply_kernel_patch(base: &[u8], patch: &[u8], verify: bool) -> Result<Vec<u8>
     }
 
     let extra = &r.u8[r.p..];
-    let mut out = vec![0u8; target_len];
+    if extra.len() != target_len - add_total {
+        bail!("invalid kernel literal length");
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(target_len)?;
+    out.resize(target_len, 0u8);
     let mut o = 0usize;
     let mut op: isize = 0;
     let mut dp = 0usize;
@@ -531,7 +577,8 @@ fn apply_kernel_patch(base: &[u8], patch: &[u8], verify: bool) -> Result<Vec<u8>
     for (add, copy, seek) in ctrl {
         if o + add + copy > out.len()
             || op < 0
-            || (op as usize) + add > src.len()
+            || (op as usize) > src.len()
+            || add > src.len() - (op as usize)
             || ep + copy > extra.len()
         {
             bail!("kernel patch: corrupt control tuple");
@@ -546,7 +593,9 @@ fn apply_kernel_patch(base: &[u8], patch: &[u8], verify: bool) -> Result<Vec<u8>
         out[o..o + copy].copy_from_slice(&extra[ep..ep + copy]);
         o += copy;
         ep += copy;
-        op += seek as isize;
+        op = op
+            .checked_add(isize::try_from(seek)?)
+            .ok_or_else(|| format_err!("kernel patch seek overflow"))?;
     }
 
     if o != out.len() {
@@ -564,57 +613,76 @@ fn apply_kernel_patch(base: &[u8], patch: &[u8], verify: bool) -> Result<Vec<u8>
 /// Unpack the SMP Wasm kernel (`unkernel.kernel.smp.kwpatch`), initrd, and cmdline directly
 /// from an unmodified `unkernel.wasm` bundle.
 pub fn unpack_smp_bundle(bundle: &[u8]) -> Result<UnpackedBundle> {
-    let sections = parse_sections(bundle)?;
-    let mut base_kernel = Vec::with_capacity(bundle.len());
-    base_kernel.extend_from_slice(&bundle[0..8]);
-
-    let mut extra_sections: Vec<&[u8]> = Vec::new();
-    let mut smp_patch: Option<&[u8]> = None;
-    let mut initrd = Vec::new();
-    let mut datadisk = Vec::new();
-    let mut cmdline = "console=hvc0 rdinit=/init".to_string();
-
-    for s in sections {
-        if s.id == 0 {
-            let (name, data) = parse_custom_name(bundle, s.payload, s.end)?;
-            if name == "unkernel.kernel.smp.kwpatch" {
-                smp_patch = Some(&bundle[data..s.end]);
-                continue;
-            }
-            if name == "unkernel.initrd" {
-                initrd = bundle[data..s.end].to_vec();
-            } else if name == "unkernel.datadisk" {
-                datadisk = bundle[data..s.end].to_vec();
-            } else if name == "unkernel.cmdline"
-                && let Ok(text) = std::str::from_utf8(&bundle[data..s.end])
-            {
-                cmdline = text.to_string();
-            }
-            if name.starts_with(BUNDLE_PREFIX) {
-                extra_sections.push(&bundle[s.start..s.end]);
-                continue;
-            }
-        }
-        base_kernel.extend_from_slice(&bundle[s.start..s.end]);
-    }
-
-    let mut smp_wasm = if let Some(patch) = smp_patch {
-        apply_kernel_patch(&base_kernel, patch, true)?
-    } else {
-        // Standalone pre-built SMP kernel (e.g., freebsd-mp.wasm, openbsd-mp.wasm,
-        // netbsd-mp.wasm) that does not wrap an unkernel.kernel.smp.kwpatch delta.
-        base_kernel
-    };
-    for sec in extra_sections {
-        smp_wasm.extend_from_slice(sec);
-    }
-
+    let parts = BundleParts::parse(bundle)?;
     Ok(UnpackedBundle {
-        smp_wasm,
-        initrd,
-        cmdline,
-        datadisk,
+        smp_wasm: parts.smp_kernel()?,
+        initrd: parts.initrd.to_vec(),
+        cmdline: parts.cmdline.to_owned(),
+        datadisk: parts.datadisk.to_vec(),
     })
+}
+
+/// Boot payloads can be read directly from the verified bundle on an AOT cache hit.
+pub(crate) struct BundleParts<'a> {
+    core: Vec<&'a [u8]>,
+    extra: Vec<&'a [u8]>,
+    smp_patch: Option<&'a [u8]>,
+    pub initrd: &'a [u8],
+    pub cmdline: &'a str,
+    pub datadisk: &'a [u8],
+}
+
+impl<'a> BundleParts<'a> {
+    pub fn parse(bundle: &'a [u8]) -> Result<Self> {
+        let sections = parse_sections(bundle)?;
+        let mut parts = Self {
+            core: vec![&bundle[..8]],
+            extra: Vec::new(),
+            smp_patch: None,
+            initrd: &[],
+            cmdline: "console=hvc0 rdinit=/init",
+            datadisk: &[],
+        };
+        for s in sections {
+            let section = &bundle[s.start..s.end];
+            if s.id == 0 {
+                let (name, data) = parse_custom_name(bundle, s.payload, s.end)?;
+                let contents = &bundle[data..s.end];
+                match name {
+                    "unkernel.kernel.smp.kwpatch" => {
+                        parts.smp_patch = Some(contents);
+                        continue;
+                    }
+                    "unkernel.initrd" => parts.initrd = contents,
+                    "unkernel.datadisk" => parts.datadisk = contents,
+                    "unkernel.cmdline" => {
+                        if let Ok(text) = std::str::from_utf8(contents) {
+                            parts.cmdline = text;
+                        }
+                    }
+                    _ => {}
+                }
+                if name.starts_with(BUNDLE_PREFIX) {
+                    parts.extra.push(section);
+                    continue;
+                }
+            }
+            parts.core.push(section);
+        }
+        Ok(parts)
+    }
+
+    pub fn smp_kernel(&self) -> Result<Vec<u8>> {
+        let base = self.core.concat();
+        let mut smp = match self.smp_patch {
+            Some(patch) => apply_kernel_patch(&base, patch, true)?,
+            None => base,
+        };
+        for section in &self.extra {
+            smp.extend_from_slice(section);
+        }
+        Ok(smp)
+    }
 }
 
 /// Ensure every mutable global in a Wasm module is exported so the multi-instance
@@ -631,11 +699,14 @@ pub fn ensure_mutable_globals_exported(wasm: &[u8]) -> Result<Vec<u8>> {
             // global indices match the Wasm global index space.
             let mut p = s.payload;
             let count = read_uleb_slice(wasm, &mut p)?;
+            if count > MAX_RECORDS {
+                bail!("too many Wasm entries");
+            }
             for _ in 0..count {
                 let mlen = read_uleb_slice(wasm, &mut p)?;
-                p += mlen;
+                p = end_at(p, mlen, s.end)?;
                 let flen = read_uleb_slice(wasm, &mut p)?;
-                p += flen;
+                p = end_at(p, flen, s.end)?;
                 if p >= s.end {
                     bail!("truncated import entry");
                 }
@@ -647,7 +718,10 @@ pub fn ensure_mutable_globals_exported(wasm: &[u8]) -> Result<Vec<u8>> {
                     }
                     0x01 => {
                         p += 1; // reftype
-                        let flags = wasm[p];
+                        let flags = *wasm
+                            .get(p)
+                            .filter(|_| p < s.end)
+                            .ok_or_else(|| format_err!("truncated import flags"))?;
                         p += 1;
                         let _ = read_uleb_u64(wasm, &mut p)?;
                         if (flags & 0x01) != 0 {
@@ -655,7 +729,10 @@ pub fn ensure_mutable_globals_exported(wasm: &[u8]) -> Result<Vec<u8>> {
                         }
                     }
                     0x02 => {
-                        let flags = wasm[p];
+                        let flags = *wasm
+                            .get(p)
+                            .filter(|_| p < s.end)
+                            .ok_or_else(|| format_err!("truncated import flags"))?;
                         p += 1;
                         let _ = read_uleb_u64(wasm, &mut p)?;
                         if (flags & 0x01) != 0 {
@@ -664,7 +741,10 @@ pub fn ensure_mutable_globals_exported(wasm: &[u8]) -> Result<Vec<u8>> {
                     }
                     0x03 => {
                         p += 1; // valtype
-                        let mutability = wasm[p];
+                        let mutability = *wasm
+                            .get(p)
+                            .filter(|_| p < s.end)
+                            .ok_or_else(|| format_err!("truncated import mutability"))?;
                         p += 1;
                         if mutability == 1 {
                             mut_globals.push(imported_globals);
@@ -682,6 +762,9 @@ pub fn ensure_mutable_globals_exported(wasm: &[u8]) -> Result<Vec<u8>> {
             // Global section
             let mut p = s.payload;
             let count = read_uleb_slice(wasm, &mut p)?;
+            if count > MAX_RECORDS {
+                bail!("too many Wasm entries");
+            }
             for i in 0..count {
                 if p + 2 > s.end {
                     bail!("truncated global entry");
@@ -727,9 +810,12 @@ pub fn ensure_mutable_globals_exported(wasm: &[u8]) -> Result<Vec<u8>> {
     if let Some(es) = export_sec {
         let mut p = es.payload;
         let count = read_uleb_slice(wasm, &mut p)?;
+        if count > MAX_RECORDS {
+            bail!("too many Wasm entries");
+        }
         for _ in 0..count {
             let nlen = read_uleb_slice(wasm, &mut p)?;
-            p += nlen;
+            p = end_at(p, nlen, es.end)?;
             if p >= es.end {
                 bail!("truncated export entry");
             }
@@ -789,6 +875,14 @@ pub fn ensure_mutable_globals_exported(wasm: &[u8]) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn patch_counts_and_offsets_are_checked_before_allocation() {
+        assert!(Reader::new(&[2, 0, 0]).count(3).is_err());
+        assert!(Reader::new(&[0xff; 10]).uleb().is_err());
+        assert!(end_at(usize::MAX, 1, 16).is_err());
+    }
+
     use crate::cache::{DEFAULT_SMP_SHA256, DEFAULT_UNKERNEL_VERSION, default_cache_dir};
 
     #[test]

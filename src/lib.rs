@@ -7,21 +7,24 @@ pub mod disk;
 pub mod fs9p;
 pub mod host;
 pub mod jit;
+mod kernel_wait;
 pub mod kwpatch;
 pub mod kwtty;
+mod limits;
 pub mod mcp;
 pub mod monitor;
 pub mod net;
 pub mod oci;
 pub mod sandbox;
+mod snapshot;
 pub mod switch;
 pub mod tls_inspect;
 pub mod vmi;
 pub mod vsock;
 
 pub use cache::{
-    DEFAULT_ALPINE_SHA256, DEFAULT_BUNDLE_SHA256, DEFAULT_SMP_SHA256, DEFAULT_UNKERNEL_VERSION,
-    default_cache_dir,
+    DEFAULT_ALPINE_SHA256, DEFAULT_BUNDLE_SHA256, DEFAULT_DEBIAN_SHA256, DEFAULT_SMP_SHA256,
+    DEFAULT_UNKERNEL_VERSION, default_cache_dir,
 };
 pub use disk::DiskSnapshot;
 pub use fs9p::{WorkspaceDiff, WorkspaceSnapshot};

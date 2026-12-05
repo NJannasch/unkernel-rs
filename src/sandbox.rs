@@ -189,7 +189,7 @@ pub fn fill_random(dst: &mut [u8]) {
 /// Apply Linux Landlock + `PR_SET_NO_NEW_PRIVS` to the current thread and all threads it
 /// subsequently spawns.
 ///
-/// Must be called **after** loading `.cwasm` and opening the `.erofs` image descriptor,
+/// Must be called **after** preparing the kernel module and opening the `.erofs` image descriptor,
 /// and **before** spawning VM kernel threads.
 ///
 /// Once applied:

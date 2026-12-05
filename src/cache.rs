@@ -1,15 +1,21 @@
 //! Artifact resolution, pinned HTTPS download with SHA-256 verification, native `kwpatch`
-//! unpacking, and version-keyed `.cwasm` AOT precompilation cache.
+//! unpacking, and on-disk AOT compilation caching.
 
-use crate::kwpatch::unpack_smp_bundle;
-use serde::{Deserialize, Serialize};
+use crate::kwpatch::BundleParts;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use wasmtime::error::Context;
 use wasmtime::{Engine, Module, Result, bail, format_err};
+
+mod native;
+
+pub(crate) fn oci_recipe_key(identity: &str) -> Option<ring::hmac::Key> {
+    native::key_for(Path::new(&format!("oci-recipe-v2-{identity}")))
+}
 
 /// Pinned upstream `unkernel` release verified with this host ABI.
 pub const DEFAULT_UNKERNEL_VERSION: &str = "0.3.0-261130-3ef745b";
@@ -26,13 +32,60 @@ pub const DEFAULT_SMP_SHA256: &str =
 pub const DEFAULT_ALPINE_SHA256: &str =
     "b7f5c84d35dbcb999a8b59e57928fc3411e5f153d7cbf8422dd8efee60da15af";
 
-const RELEASE_REPO: &str = "pithings/unkernel";
+/// Expected SHA-256 of `debian.erofs` for `DEFAULT_UNKERNEL_VERSION`.
+pub const DEFAULT_DEBIAN_SHA256: &str =
+    "3287d779063081d036e1e616ef0b41c601736ad46ad778ad048644a26eaa7450";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct BundleMeta {
-    bundle_sha256: String,
-    smp_sha256: String,
-    cmdline: String,
+const RELEASE_REPO: &str = "pithings/unkernel";
+const MAX_BUNDLE_BYTES: u64 = 256 << 20;
+const MAX_DISTRO_BYTES: u64 = 4 << 30;
+
+fn validate_version(version: &str) -> Result<()> {
+    if version.len() > 128
+        || !version
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        || !version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-+_".contains(&b))
+        || version.contains("..")
+        || version.ends_with('.')
+    {
+        bail!("invalid unkernel version");
+    }
+    Ok(())
+}
+
+fn bundle_pin(version: &str) -> Result<String> {
+    if version == DEFAULT_UNKERNEL_VERSION {
+        return Ok(DEFAULT_BUNDLE_SHA256.into());
+    }
+    let pin = std::env::var("UNKERNEL_RS_BUNDLE_SHA256").unwrap_or_default();
+    if pin.len() != 64 || !pin.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!(
+            "set UNKERNEL_RS_BUNDLE_SHA256 to a trusted SHA-256 for version {version}, or supply a verified local --bundle"
+        );
+    }
+    Ok(pin.to_ascii_lowercase())
+}
+
+/// Reuse native code on disk, refresh it, or compile solely from Wasm.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum KernelCacheMode {
+    Reuse,
+    Rebuild,
+    MemoryOnly,
+}
+
+impl KernelCacheMode {
+    pub fn from_options(rebuild: bool, no_disk_cache: bool) -> Self {
+        match (no_disk_cache, rebuild) {
+            (true, _) => Self::MemoryOnly,
+            (false, true) => Self::Rebuild,
+            (false, false) => Self::Reuse,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -57,6 +110,7 @@ pub struct ResolvedArtifacts {
     pub datadisk_template: Vec<u8>,
     pub cmdline: String,
     pub distro_path: Option<PathBuf>,
+    pub(crate) distro_disk: Option<std::sync::Arc<File>>,
     pub cache_dir: PathBuf,
     pub cwasm_path: PathBuf,
 }
@@ -93,40 +147,90 @@ pub fn default_cache_dir() -> PathBuf {
     std::env::temp_dir().join("unkernel-rs-cache")
 }
 
-fn replace_file(src: &Path, dest: &Path) -> std::io::Result<()> {
-    #[cfg(windows)]
-    {
-        if dest.exists() {
-            let _ = fs::remove_file(dest);
-        }
-    }
-    fs::rename(src, dest)
-}
-
-fn upstream_unkernel_cache_dir(version: &str) -> Option<PathBuf> {
+fn upstream_unkernel_cache_root() -> Option<PathBuf> {
     if let Ok(dir) = std::env::var("UNKERNEL_CACHE_DIR")
         && !dir.is_empty()
     {
-        return Some(PathBuf::from(dir).join(format!("v{version}")));
+        return Some(PathBuf::from(dir));
     }
     if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
         && Path::new(&xdg).is_absolute()
     {
-        return Some(
-            PathBuf::from(xdg)
-                .join("unkernel")
-                .join(format!("v{version}")),
-        );
+        return Some(PathBuf::from(xdg).join("unkernel"));
     }
     std::env::var("HOME")
         .ok()
         .filter(|h| !h.is_empty())
-        .map(|h| {
-            PathBuf::from(h)
-                .join(".cache")
-                .join("unkernel")
-                .join(format!("v{version}"))
-        })
+        .map(|h| PathBuf::from(h).join(".cache").join("unkernel"))
+}
+
+/// A distro image file found in a versioned artifact cache.
+pub struct CachedDistroImage {
+    pub release: String,
+    pub path: PathBuf,
+    pub size_bytes: u64,
+}
+
+/// List distro image files in the configured cache and the upstream fallback cache.
+pub fn list_cached_distro_images(cache_root: &Path) -> Result<Vec<CachedDistroImage>> {
+    let upstream_root = upstream_unkernel_cache_root().filter(|root| root != cache_root);
+    let mut images = Vec::new();
+    for root in std::iter::once(cache_root.to_path_buf()).chain(upstream_root) {
+        let Some(releases) = read_cache_dir(&root)? else {
+            continue;
+        };
+        for directory in releases {
+            let directory = directory?.path();
+            let Some(release) = directory
+                .file_name()
+                .and_then(|name| name.to_str())
+                .filter(|name| name.starts_with('v') && name.len() > 1)
+            else {
+                continue;
+            };
+            if !directory.is_dir() {
+                continue;
+            }
+            let Some(files) = read_cache_dir(&directory)? else {
+                continue;
+            };
+            for file in files {
+                let path = file?.path();
+                if !path.extension().is_some_and(|extension| {
+                    extension.eq_ignore_ascii_case("erofs")
+                        || extension.eq_ignore_ascii_case("ext4")
+                }) {
+                    continue;
+                }
+                let metadata = match path.metadata() {
+                    Ok(metadata) => metadata,
+                    Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                    Err(error) => {
+                        return Err(error).with_context(|| format!("stat {}", path.display()));
+                    }
+                };
+                if metadata.is_file() {
+                    images.push(CachedDistroImage {
+                        release: release.to_owned(),
+                        path,
+                        size_bytes: metadata.len(),
+                    });
+                }
+            }
+        }
+    }
+    images.sort_by(|a, b| a.release.cmp(&b.release).then_with(|| a.path.cmp(&b.path)));
+    Ok(images)
+}
+
+fn read_cache_dir(directory: &Path) -> Result<Option<fs::ReadDir>> {
+    match fs::read_dir(directory) {
+        Ok(entries) => Ok(Some(entries)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => {
+            Err(error).with_context(|| format!("read cache directory {}", directory.display()))
+        }
+    }
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -154,52 +258,62 @@ pub fn sha256_file(path: &Path) -> Result<String> {
         .collect())
 }
 
-fn download_to_file(urls: &[String], dest: &Path, expected_sha256: Option<&str>) -> Result<()> {
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).with_context(|| format!("mkdir {}", parent.display()))?;
-    }
-    let tmp = dest.with_extension("tmp");
+fn download_to_file(
+    urls: &[String],
+    dest: &Path,
+    expected_sha256: &str,
+    expected_size: Option<u64>,
+) -> Result<()> {
+    let parent = dest
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).with_context(|| format!("mkdir {}", parent.display()))?;
     let mut last_err = None;
 
     for url in urls {
         match ureq::get(url).set("User-Agent", "unkernel-rs/0.1").call() {
             Ok(resp) => {
                 let mut reader = resp.into_reader();
-                let mut out =
-                    File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+                let mut out = tempfile::NamedTempFile::new_in(parent)?;
                 let mut hasher = Sha256::new();
                 let mut buf = [0u8; 64 * 1024];
+                let mut size = 0u64;
                 loop {
                     let n = reader.read(&mut buf)?;
                     if n == 0 {
                         break;
                     }
+                    size += n as u64;
+                    if size > expected_size.unwrap_or(MAX_BUNDLE_BYTES) {
+                        bail!("{url}: download exceeds its size limit");
+                    }
                     out.write_all(&buf[..n])?;
                     hasher.update(&buf[..n]);
                 }
+                if let Some(expected) = expected_size
+                    && size != expected
+                {
+                    bail!("{url}: downloaded {size} bytes, expected {expected}");
+                }
                 out.flush()?;
-                drop(out);
 
                 let got: String = hasher
                     .finalize()
                     .iter()
                     .map(|b| format!("{b:02x}"))
                     .collect();
-                if let Some(expected) = expected_sha256
-                    && got != expected
-                {
-                    let _ = fs::remove_file(&tmp);
+                if got != expected_sha256 {
                     last_err = Some(format!(
-                        "{url}: SHA-256 mismatch (got {got}, expected {expected})"
+                        "{url}: SHA-256 mismatch (got {got}, expected {expected_sha256})"
                     ));
                     continue;
                 }
-                replace_file(&tmp, dest)
-                    .with_context(|| format!("rename {} -> {}", tmp.display(), dest.display()))?;
+                out.persist(dest)
+                    .with_context(|| format!("persist download to {}", dest.display()))?;
                 return Ok(());
             }
             Err(e) => {
-                let _ = fs::remove_file(&tmp);
                 last_err = Some(format!("{url}: {e}"));
             }
         }
@@ -220,37 +334,38 @@ pub fn resolve_bundle_path(
     version: &str,
     offline: bool,
 ) -> Result<PathBuf> {
+    Ok(resolve_bundle(explicit, cache_root, version, offline)?.0)
+}
+
+fn resolve_bundle(
+    explicit: Option<&Path>,
+    cache_root: &Path,
+    version: &str,
+    offline: bool,
+) -> Result<(PathBuf, Option<String>)> {
+    validate_version(version)?;
     if let Some(p) = explicit {
         if !p.exists() {
             bail!("bundle file not found: {}", p.display());
         }
-        return Ok(p.to_path_buf());
+        return Ok((p.to_path_buf(), None));
     }
     if let Ok(env_path) = std::env::var("UNKERNEL_BUNDLE_PATH")
         && !env_path.is_empty()
     {
         let p = PathBuf::from(env_path);
         if p.exists() {
-            return Ok(p);
+            return Ok((p, None));
         }
     }
 
     let ver_dir = cache_root.join(format!("v{version}"));
     let cached = ver_dir.join("unkernel.wasm");
-    let expected_sha = if version == DEFAULT_UNKERNEL_VERSION {
-        Some(DEFAULT_BUNDLE_SHA256)
-    } else {
-        None
-    };
-
-    if cached.exists() {
-        if let Some(exp) = expected_sha {
-            if sha256_file(&cached).ok().as_deref() == Some(exp) {
-                return Ok(cached);
-            }
-        } else {
-            return Ok(cached);
-        }
+    let expected_sha = bundle_pin(version)?;
+    if fs::metadata(&cached).is_ok_and(|m| m.is_file() && m.len() <= MAX_BUNDLE_BYTES)
+        && sha256_file(&cached).is_ok_and(|sha| sha == expected_sha)
+    {
+        return Ok((cached, Some(expected_sha)));
     }
 
     if offline {
@@ -264,8 +379,53 @@ pub fn resolve_bundle_path(
         format!("https://cdn.jsdelivr.net/npm/unkernel@{version}/dist/unkernel.wasm"),
         format!("https://unpkg.com/unkernel@{version}/dist/unkernel.wasm"),
     ];
-    download_to_file(&urls, &cached, expected_sha)?;
-    Ok(cached)
+    download_to_file(&urls, &cached, &expected_sha, None)?;
+    Ok((cached, Some(expected_sha)))
+}
+
+fn distro_pin(version: &str, name: &str) -> Result<String> {
+    match (version, name) {
+        (DEFAULT_UNKERNEL_VERSION, "alpine") => Ok(DEFAULT_ALPINE_SHA256.into()),
+        (DEFAULT_UNKERNEL_VERSION, "debian") => Ok(DEFAULT_DEBIAN_SHA256.into()),
+        _ => {
+            let pin = std::env::var("UNKERNEL_RS_DISTRO_SHA256").unwrap_or_default();
+            if pin.len() != 64 || !pin.bytes().all(|b| b.is_ascii_hexdigit()) {
+                bail!(
+                    "set UNKERNEL_RS_DISTRO_SHA256 to an independently trusted digest for {name} {version}, or supply --distro-file"
+                );
+            }
+            Ok(pin.to_ascii_lowercase())
+        }
+    }
+}
+
+/// Copy and hash the same stream into a private file retained for all VM reads.
+fn open_distro_disk(path: &Path, pin: Option<&str>) -> Result<std::sync::Arc<File>> {
+    let source = File::open(path)?;
+    let Some(pin) = pin else {
+        return Ok(std::sync::Arc::new(source));
+    };
+    let mut source = source.take(MAX_DISTRO_BYTES + 1);
+    let mut private = tempfile::tempfile()?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0; 65536];
+    let mut total = 0u64;
+    loop {
+        let n = source.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > MAX_DISTRO_BYTES {
+            bail!("distro size exceeds limit");
+        }
+        digest.update(&buffer[..n]);
+        private.write_all(&buffer[..n])?;
+    }
+    if format!("{:x}", digest.finalize()) != pin {
+        bail!("distro image checksum mismatch");
+    }
+    Ok(std::sync::Arc::new(private))
 }
 
 /// Ensure the named distro image (`alpine`, `debian`, etc.) is available locally.
@@ -276,6 +436,7 @@ pub fn resolve_distro_path(
     version: &str,
     offline: bool,
 ) -> Result<Option<PathBuf>> {
+    validate_version(version)?;
     if let Some(p) = explicit_file {
         if !p.exists() {
             bail!("distro image not found: {}", p.display());
@@ -295,39 +456,69 @@ pub fn resolve_distro_path(
         bail!("invalid distro name {name:?} (expected [a-z0-9]+)");
     }
 
-    let ver_dir = cache_root.join(format!("v{version}"));
-    let candidate_names = [format!("{name}.erofs"), format!("{name}.ext4")];
-
-    // Check unkernel-rs cache first, then upstream ~/.cache/unkernel/v{version}/
-    let mut search_dirs = vec![ver_dir.clone()];
-    if let Some(up) = upstream_unkernel_cache_dir(version) {
-        search_dirs.push(up);
-    }
-
-    let pinned_alpine = name == "alpine" && version == DEFAULT_UNKERNEL_VERSION;
-    for dir in &search_dirs {
-        for fname in &candidate_names {
-            let p = dir.join(fname);
-            if p.exists() {
-                if pinned_alpine && fname == "alpine.erofs" {
-                    if sha256_file(&p).ok().as_deref() == Some(DEFAULT_ALPINE_SHA256) {
-                        return Ok(Some(p));
-                    }
-                } else {
-                    return Ok(Some(p));
+    let base = format!("https://github.com/{RELEASE_REPO}/releases/download/v{version}/");
+    let pin = distro_pin(version, name)?;
+    let entry = match (version, name) {
+        (DEFAULT_UNKERNEL_VERSION, "alpine") => DistroEntry {
+            name: name.into(),
+            file: "alpine.erofs".into(),
+            size: 4_046_848,
+            sha256: DEFAULT_ALPINE_SHA256.into(),
+        },
+        (DEFAULT_UNKERNEL_VERSION, "debian") => DistroEntry {
+            name: name.into(),
+            file: "debian.erofs".into(),
+            size: 77_791_232,
+            sha256: DEFAULT_DEBIAN_SHA256.into(),
+        },
+        _ if offline => {
+            let release = format!("v{version}");
+            for root in
+                std::iter::once(cache_root.to_path_buf()).chain(upstream_unkernel_cache_root())
+            {
+                let path = root.join(&release).join(format!("{name}.erofs"));
+                if fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= MAX_DISTRO_BYTES)
+                    && sha256_file(&path).is_ok_and(|sha| sha == pin)
+                {
+                    return Ok(Some(path));
                 }
             }
+            bail!("no cached {name} image matching the trusted pin");
+        }
+        _ => fetch_distro_entry(&base, name)?,
+    };
+    if !entry.sha256.eq_ignore_ascii_case(&pin) {
+        bail!("distro release metadata does not match the independently trusted SHA-256");
+    }
+    let release = format!("v{version}");
+    let ver_dir = cache_root.join(&release);
+    let upstream_dir = upstream_unkernel_cache_root().map(|root| root.join(&release));
+    let local_filename = format!("{name}.erofs");
+    for dir in std::iter::once(ver_dir.clone()).chain(upstream_dir) {
+        let path = dir.join(&local_filename);
+        if cached_distro_matches(&path, &entry) {
+            return Ok(Some(path));
         }
     }
 
     if offline {
         bail!(
-            "distro {name:?} not cached in {} and --offline is set (pass --distro-file PATH or run `unkernel-rs fetch`)",
+            "no verified cached image for {name:?} in {} (run `unkernel-rs fetch` or pass --distro-file PATH)",
             ver_dir.display()
         );
     }
+    let dest = ver_dir.join(local_filename);
+    let img_url = format!("{base}{}", entry.file);
+    download_to_file(&[img_url], &dest, &pin, Some(entry.size))?;
+    Ok(Some(dest))
+}
 
-    let base = format!("https://github.com/{RELEASE_REPO}/releases/download/v{version}/");
+fn cached_distro_matches(path: &Path, entry: &DistroEntry) -> bool {
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() == entry.size)
+        && sha256_file(path).is_ok_and(|sha256| sha256.eq_ignore_ascii_case(&entry.sha256))
+}
+
+fn fetch_distro_entry(base: &str, name: &str) -> Result<DistroEntry> {
     let index_url = format!("{base}distros.json");
     let index_text = ureq::get(&index_url)
         .set("User-Agent", "unkernel-rs/0.1")
@@ -337,42 +528,32 @@ pub fn resolve_distro_path(
         .with_context(|| format!("read {index_url}"))?;
     let index: DistroIndex =
         serde_json::from_str(&index_text).with_context(|| format!("parse {index_url}"))?;
-
     let entry = index
         .distros
         .into_iter()
         .find(|d| d.name == name)
         .ok_or_else(|| format_err!("distro {name:?} not found in {index_url}"))?;
-
-    if entry.file.contains('/') || entry.file.contains('\\') || entry.file.contains("..") {
+    if entry.size > MAX_DISTRO_BYTES
+        || entry.sha256.len() != 64
+        || !entry.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        bail!("invalid distro size or SHA-256 in release index");
+    }
+    if !entry
+        .file
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphanumeric)
+        || !entry
+            .file
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        || entry.file.contains("..")
+        || entry.file.ends_with('.')
+    {
         bail!("unsafe distro filename in index: {:?}", entry.file);
     }
-
-    let dest = ver_dir.join(&entry.file);
-    let img_url = format!("{base}{}", entry.file);
-    download_to_file(&[img_url], &dest, Some(&entry.sha256))?;
-    let meta = fs::metadata(&dest)?;
-    if meta.len() != entry.size {
-        let _ = fs::remove_file(&dest);
-        bail!(
-            "downloaded {} size {} != expected {}",
-            dest.display(),
-            meta.len(),
-            entry.size
-        );
-    }
-    Ok(Some(dest))
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct FreebsdBuildJson {
-    files: FreebsdBuildFiles,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct FreebsdBuildFiles {
-    kernel: String,
-    root: String,
+    Ok(entry)
 }
 
 fn prepare_freebsd_artifacts(
@@ -380,7 +561,7 @@ fn prepare_freebsd_artifacts(
     cache_root: &Path,
     offline: bool,
     epoch_enabled: bool,
-    rebuild_cache: bool,
+    cache_mode: KernelCacheMode,
 ) -> Result<ResolvedArtifacts> {
     const FREEBSD_BASE: &str = "https://freebsd.deglitch.com/";
     let fb_dir = cache_root.join("freebsd");
@@ -388,72 +569,61 @@ fn prepare_freebsd_artifacts(
     let kernel_path = fb_dir.join("freebsd.wasm");
     let root_path = fb_dir.join("freebsd-minimal.uzip");
 
-    if !kernel_path.exists() || !root_path.exists() {
+    // FreeBSD build published 2026-12-04, stass/freebsd-src-wasm@6fb6d500.
+    const KERNEL_SHA: &str = "47269b8784341b764df49efb7e4571ecfd7abcd63d2b7f7afd45688e90ae32d7";
+    const ROOT_SHA: &str = "a1934b33d607369e7aa240028a41a47f91f6b5c8dff23772d4c31a2c17c07334";
+    const KERNEL_SIZE: u64 = 5_067_664;
+    for (path, filename, sha, size) in [
+        (
+            &kernel_path,
+            "kernel-47269b8784341b76.wasm",
+            KERNEL_SHA,
+            KERNEL_SIZE,
+        ),
+        (
+            &root_path,
+            "minimal-a1934b33d607369e.uzip",
+            ROOT_SHA,
+            52_621_312,
+        ),
+    ] {
+        if fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == size)
+            && sha256_file(path).is_ok_and(|digest| digest == sha)
+        {
+            continue;
+        }
         if offline {
             bail!(
-                "FreeBSD artifacts not cached at {} and --offline is set",
-                fb_dir.display()
+                "verified FreeBSD artifact missing at {} in offline mode",
+                path.display()
             );
         }
-        let resp = ureq::get(&format!("{FREEBSD_BASE}build.json"))
-            .set("User-Agent", "unkernel-rs")
-            .call()
-            .context("fetch freebsd.deglitch.com/build.json")?;
-        let build: FreebsdBuildJson = serde_json::from_reader(resp.into_reader())
-            .context("parse freebsd.deglitch.com/build.json")?;
-        if !kernel_path.exists() {
-            download_to_file(
-                &[format!("{FREEBSD_BASE}{}", build.files.kernel)],
-                &kernel_path,
-                None,
-            )?;
-        }
-        if !root_path.exists() {
-            download_to_file(
-                &[format!("{FREEBSD_BASE}{}", build.files.root)],
-                &root_path,
-                None,
-            )?;
-        }
+        download_to_file(
+            &[format!("{FREEBSD_BASE}{filename}")],
+            path,
+            sha,
+            Some(size),
+        )?;
     }
 
     let t0 = Instant::now();
-    let kernel_sha = sha256_file(&kernel_path)?;
     let cwasm_name = format!(
-        "freebsd-{}-wt48-mg1-{}-ep{}.cwasm",
-        &kernel_sha[..12],
+        "freebsd-{KERNEL_SHA}-wt48-mg1-{}-ep{}.cwasm",
         std::env::consts::ARCH,
         if epoch_enabled { 1 } else { 0 }
     );
     let cwasm_path = fb_dir.join(cwasm_name);
-    let (module, from_cwasm_cache) = if !rebuild_cache && cwasm_path.exists() {
-        match unsafe { Module::deserialize_file(engine, &cwasm_path) } {
-            Ok(m) => (m, true),
-            Err(_) => {
-                let raw = fs::read(&kernel_path)?;
-                let patched = crate::kwpatch::ensure_mutable_globals_exported(&raw)?;
-                let m = Module::new(engine, &patched)?;
-                if let Ok(serialized) = m.serialize() {
-                    let tmp = cwasm_path.with_extension("tmp");
-                    if fs::write(&tmp, serialized).is_ok() {
-                        let _ = replace_file(&tmp, &cwasm_path);
-                    }
-                }
-                (m, false)
-            }
+    let (module, from_cwasm_cache) = load_or_compile(engine, &cwasm_path, cache_mode, || {
+        let mut raw = Vec::new();
+        File::open(&kernel_path)?
+            .take(KERNEL_SIZE + 1)
+            .read_to_end(&mut raw)?;
+        if raw.len() as u64 != KERNEL_SIZE || sha256_hex(&raw) != KERNEL_SHA {
+            bail!("FreeBSD kernel checksum mismatch");
         }
-    } else {
-        let raw = fs::read(&kernel_path)?;
         let patched = crate::kwpatch::ensure_mutable_globals_exported(&raw)?;
-        let m = Module::new(engine, &patched)?;
-        if let Ok(serialized) = m.serialize() {
-            let tmp = cwasm_path.with_extension("tmp");
-            if fs::write(&tmp, serialized).is_ok() {
-                let _ = replace_file(&tmp, &cwasm_path);
-            }
-        }
-        (m, false)
-    };
+        Module::new(engine, patched)
+    })?;
 
     Ok(ResolvedArtifacts {
         module,
@@ -462,6 +632,7 @@ fn prepare_freebsd_artifacts(
         initrd: Vec::new(),
         datadisk_template: Vec::new(),
         cmdline: "vfs.root.mountfrom=ufs:/dev/kwblk0.uzip".to_string(),
+        distro_disk: Some(open_distro_disk(&root_path, Some(ROOT_SHA))?),
         distro_path: Some(root_path),
         cache_dir: fb_dir,
         cwasm_path,
@@ -481,20 +652,51 @@ pub fn prepare_artifacts(
     epoch_enabled: bool,
     rebuild_cache: bool,
 ) -> Result<ResolvedArtifacts> {
+    prepare_artifacts_for_cpus(
+        engine,
+        bundle_override,
+        distro_name,
+        distro_file_override,
+        cache_root,
+        version,
+        offline,
+        epoch_enabled,
+        KernelCacheMode::from_options(rebuild_cache, false),
+        1,
+    )
+}
+
+/// Prepare the kernel for the requested CPU count. Multi-vCPU kernels expose
+/// their blocking waits to the host so all workers can be interrupted at exit.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_artifacts_for_cpus(
+    engine: &Engine,
+    bundle_override: Option<&Path>,
+    distro_name: Option<&str>,
+    distro_file_override: Option<&Path>,
+    cache_root: &Path,
+    version: &str,
+    offline: bool,
+    epoch_enabled: bool,
+    cache_mode: KernelCacheMode,
+    cpus: u32,
+) -> Result<ResolvedArtifacts> {
+    validate_version(version)?;
+    if !(1..=crate::host::MAX_VCPUS).contains(&cpus) {
+        bail!("unsupported vCPU count {cpus}");
+    }
+    if cpus > 1 && distro_name == Some("freebsd") {
+        bail!("multiple vCPUs require the Linux SMP kernel");
+    }
     if bundle_override.is_none() && distro_file_override.is_none() && distro_name == Some("freebsd")
     {
-        return prepare_freebsd_artifacts(
-            engine,
-            cache_root,
-            offline,
-            epoch_enabled,
-            rebuild_cache,
-        );
+        return prepare_freebsd_artifacts(engine, cache_root, offline, epoch_enabled, cache_mode);
     }
     let ver_dir = cache_root.join(format!("v{version}"));
     fs::create_dir_all(&ver_dir).with_context(|| format!("mkdir {}", ver_dir.display()))?;
 
-    let bundle_path = resolve_bundle_path(bundle_override, cache_root, version, offline)?;
+    let (bundle_path, expected_sha) =
+        resolve_bundle(bundle_override, cache_root, version, offline)?;
     let distro_path = resolve_distro_path(
         distro_name,
         distro_file_override,
@@ -504,121 +706,169 @@ pub fn prepare_artifacts(
     )?;
 
     let t0 = Instant::now();
-    let meta_path = ver_dir.join("bundle-meta.json");
-    let initrd_path = ver_dir.join("initrd.bin");
-    let datadisk_path = ver_dir.join("datadisk.kwsparse.gz");
-
-    // Fast path: if bundle is the default cached bundle (or matches meta), skip re-unpacking 10.8 MiB!
-    let cached_meta: Option<BundleMeta> = fs::read_to_string(&meta_path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok());
-
-    let bundle_sha = if bundle_override.is_none()
-        && version == DEFAULT_UNKERNEL_VERSION
-        && cached_meta
-            .as_ref()
-            .is_some_and(|m| m.bundle_sha256 == DEFAULT_BUNDLE_SHA256)
-    {
-        DEFAULT_BUNDLE_SHA256.to_string()
+    let mut bundle_bytes = Vec::new();
+    File::open(&bundle_path)?
+        .take(MAX_BUNDLE_BYTES + 1)
+        .read_to_end(&mut bundle_bytes)?;
+    if bundle_bytes.len() as u64 > MAX_BUNDLE_BYTES {
+        bail!("kernel bundle exceeds size limit");
+    }
+    let bundle_sha = sha256_hex(&bundle_bytes);
+    if expected_sha.as_ref().is_some_and(|pin| pin != &bundle_sha) {
+        bail!("kernel bundle checksum mismatch");
+    }
+    // Keep the existing single-CPU filename for the pinned upstream kernel.
+    let cache_id = if bundle_sha == DEFAULT_BUNDLE_SHA256 {
+        &DEFAULT_SMP_SHA256[..12]
     } else {
-        sha256_file(&bundle_path)?
+        &bundle_sha
     };
-
-    let (smp_sha, initrd, datadisk_template, cmdline, unpacked_smp) = match cached_meta {
-        Some(m)
-            if !rebuild_cache
-                && m.bundle_sha256 == bundle_sha
-                && initrd_path.exists()
-                && datadisk_path.exists() =>
-        {
-            let initrd = fs::read(&initrd_path)?;
-            let datadisk_template = fs::read(&datadisk_path)?;
-            (m.smp_sha256, initrd, datadisk_template, m.cmdline, None)
-        }
-        _ => {
-            let bundle_bytes = fs::read(&bundle_path)
-                .with_context(|| format!("read {}", bundle_path.display()))?;
-            let unpacked = unpack_smp_bundle(&bundle_bytes)?;
-            let smp_sha = sha256_hex(&unpacked.smp_wasm);
-            fs::write(&initrd_path, &unpacked.initrd)?;
-            fs::write(&datadisk_path, &unpacked.datadisk)?;
-            let meta = BundleMeta {
-                bundle_sha256: bundle_sha.clone(),
-                smp_sha256: smp_sha.clone(),
-                cmdline: unpacked.cmdline.clone(),
-            };
-            fs::write(&meta_path, serde_json::to_vec_pretty(&meta)?)?;
-            (
-                smp_sha,
-                unpacked.initrd,
-                unpacked.datadisk,
-                unpacked.cmdline,
-                Some(unpacked.smp_wasm),
-            )
-        }
-    };
-
-    let cwasm_name = format!(
-        "unkernel-smp-{}-wt48-mg1-{}-ep{}.cwasm",
-        &smp_sha[..12],
+    let smp = cpus > 1;
+    let cwasm_path = ver_dir.join(format!(
+        "unkernel-smp-{cache_id}-wt48-mg1{}-{}-ep{}.cwasm",
+        if smp { "-wait1" } else { "" },
         std::env::consts::ARCH,
-        if epoch_enabled { 1 } else { 0 }
-    );
-    let cwasm_path = ver_dir.join(cwasm_name);
-
-    let (module, from_cwasm_cache) = if !rebuild_cache && cwasm_path.exists() {
-        // SAFETY: cache filename encodes exact SMP kernel SHA-256, wasmtime version, arch, and epoch setting.
-        match unsafe { Module::deserialize_file(engine, &cwasm_path) } {
-            Ok(m) => (m, true),
-            Err(_) => {
-                // Stale/corrupt cache — transparently recompile
-                let smp_bytes = match unpacked_smp {
-                    Some(b) => b,
-                    None => {
-                        let bundle_bytes = fs::read(&bundle_path)?;
-                        unpack_smp_bundle(&bundle_bytes)?.smp_wasm
-                    }
-                };
-                let smp_bytes = crate::kwpatch::ensure_mutable_globals_exported(&smp_bytes)?;
-                let m = Module::new(engine, &smp_bytes)?;
-                if let Ok(serialized) = m.serialize() {
-                    let tmp = cwasm_path.with_extension("tmp");
-                    if fs::write(&tmp, serialized).is_ok() {
-                        let _ = replace_file(&tmp, &cwasm_path);
-                    }
-                }
-                (m, false)
-            }
-        }
-    } else {
-        let smp_bytes = match unpacked_smp {
-            Some(b) => b,
-            None => {
-                let bundle_bytes = fs::read(&bundle_path)?;
-                unpack_smp_bundle(&bundle_bytes)?.smp_wasm
-            }
+        u8::from(epoch_enabled),
+    ));
+    let parts = BundleParts::parse(&bundle_bytes)?;
+    let (module, from_cwasm_cache) = load_or_compile(engine, &cwasm_path, cache_mode, || {
+        let wasm = crate::kwpatch::ensure_mutable_globals_exported(&parts.smp_kernel()?)?;
+        let wasm = if smp {
+            crate::kernel_wait::interruptible_kernel(&wasm)?
+        } else {
+            wasm
         };
-        let smp_bytes = crate::kwpatch::ensure_mutable_globals_exported(&smp_bytes)?;
-        let m = Module::new(engine, &smp_bytes)?;
-        if let Ok(serialized) = m.serialize() {
-            let tmp = cwasm_path.with_extension("tmp");
-            if fs::write(&tmp, serialized).is_ok() {
-                let _ = replace_file(&tmp, &cwasm_path);
-            }
-        }
-        (m, false)
-    };
+        Module::new(engine, wasm)
+    })?;
+    if smp && module.get_export("kw_secondary_entry").is_none() {
+        bail!("multiple vCPUs require an SMP kernel exporting kw_secondary_entry");
+    }
 
     let load_ms = t0.elapsed().as_millis() as u64;
     Ok(ResolvedArtifacts {
         module,
         from_cwasm_cache,
         load_ms,
-        initrd,
-        datadisk_template,
-        cmdline,
+        initrd: parts.initrd.to_vec(),
+        datadisk_template: parts.datadisk.to_vec(),
+        cmdline: parts.cmdline.to_owned(),
+        distro_disk: distro_path
+            .as_deref()
+            .map(|path| {
+                let pin = if distro_file_override.is_none() {
+                    distro_name
+                        .map(|name| distro_pin(version, name))
+                        .transpose()?
+                } else {
+                    None
+                };
+                open_distro_disk(path, pin.as_deref())
+            })
+            .transpose()?,
         distro_path,
         cache_dir: ver_dir,
         cwasm_path,
     })
+}
+
+fn load_or_compile(
+    engine: &Engine,
+    cache_path: &Path,
+    mode: KernelCacheMode,
+    compile: impl FnOnce() -> Result<Module>,
+) -> Result<(Module, bool)> {
+    if mode == KernelCacheMode::MemoryOnly {
+        return Ok((compile()?, false));
+    }
+    let Some(key) = native::key_for(cache_path) else {
+        return Ok((compile()?, false));
+    };
+    if mode == KernelCacheMode::Reuse
+        && let Some(module) = native::load(engine, cache_path, &key)
+    {
+        return Ok((module, true));
+    }
+    let module = compile()?;
+    if let Ok(serialized) = module.serialize() {
+        let _ = native::store(cache_path, &key, &serialized);
+    }
+    Ok((module, false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vm_disk_reads_the_exact_verified_copy() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("image");
+        fs::write(&path, b"original")?;
+        let digest = sha256_hex(b"original");
+        let image = open_distro_disk(&path, Some(&digest))?;
+        fs::write(&path, b"modified")?;
+        let mut data = [0; 8];
+        crate::disk::file_read_exact_at(&image, &mut data, 0)?;
+        assert_eq!(&data, b"original");
+        assert!(open_distro_disk(&path, Some(&digest)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn cached_distro_requires_the_expected_digest() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("debian.erofs");
+        let image = b"expected bytes";
+        let entry = DistroEntry {
+            name: "debian".into(),
+            file: "debian.erofs".into(),
+            size: image.len() as u64,
+            sha256: sha256_hex(image),
+        };
+        fs::write(&path, image)?;
+        assert!(cached_distro_matches(&path, &entry));
+        fs::write(&path, b"modified bytes")?;
+        assert!(!cached_distro_matches(&path, &entry));
+        Ok(())
+    }
+
+    #[test]
+    fn disk_cache_can_be_reused_rebuilt_or_bypassed() -> Result<()> {
+        use KernelCacheMode::{MemoryOnly, Rebuild, Reuse};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("kernel.cwasm");
+        let engine = Engine::default();
+        let compile = || Module::new(&engine, b"\0asm\x01\0\0\0");
+        assert!(!load_or_compile(&engine, &path, MemoryOnly, compile)?.1);
+        assert!(!path.exists());
+        assert!(!load_or_compile(&engine, &path, Reuse, compile)?.1);
+        if native::key_for(&path).is_none() {
+            // On hosts without a private key store every request compiles from Wasm.
+            assert!(!path.exists());
+            assert!(!load_or_compile(&engine, &path, Reuse, compile)?.1);
+            return Ok(());
+        }
+        let (_, hit) = load_or_compile(&Engine::default(), &path, Reuse, || {
+            bail!("unexpected miss")
+        })?;
+        assert!(hit);
+        let copied = dir.path().join("another-kernel.cwasm");
+        fs::copy(&path, &copied)?;
+        assert!(!load_or_compile(&engine, &copied, Reuse, compile)?.1);
+        let mut altered = fs::read(&path)?;
+        *altered.last_mut().unwrap() ^= 1;
+        fs::write(&path, altered)?;
+        assert!(!load_or_compile(&engine, &path, Reuse, compile)?.1);
+        assert!(!load_or_compile(&engine, &path, MemoryOnly, compile)?.1);
+        assert!(!load_or_compile(&engine, &path, Rebuild, compile)?.1);
+        Ok(())
+    }
+
+    #[test]
+    fn release_versions_are_single_cache_components() {
+        assert!(validate_version(DEFAULT_UNKERNEL_VERSION).is_ok());
+        for version in ["", "../local", "1/test", "1\\test", "1?x", "1."] {
+            assert!(validate_version(version).is_err());
+        }
+    }
 }

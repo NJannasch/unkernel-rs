@@ -2,13 +2,13 @@
 //!
 //! Each compiled ARM64 basic block is emitted by the guest kernel as a tiny Wasm module
 //! importing `env.memory` and `env.table` and exporting function `f`. We compile each block
-//! ONCE via `wasmtime::Module::new` (which is `Send + Sync`) and share it across all per-task
-//! `Store`s using a lock-free `jit_epoch` check on task resume.
+//! once per vCPU via `wasmtime::Module::new` and share it across that CPU's per-task
+//! `Store`s using a lock-free epoch check on task resume.
 
 use serde::Serialize;
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use wasmtime::{
     AsContextMut, Engine, Extern, Instance, Module, Ref, Result, SharedMemory, Table, Val,
@@ -22,7 +22,7 @@ const CAP_SHARED: i32 = 8;
 const CAP_TABLE: i32 = 16;
 const CAP_SIMD: i32 = 32;
 const WARM_FLAG: i32 = 1;
-const MAX_JIT_MODULE_BYTES: usize = 1 << 20;
+pub(crate) const MAX_JIT_MODULE_BYTES: usize = 1 << 20;
 
 /// Runtime statistics for `kwemu` -> Cranelift dynamic guest block compilation.
 #[derive(Debug, Clone, Default, Serialize)]
@@ -39,6 +39,24 @@ pub struct JitStats {
     pub bytes: u64,
 }
 
+impl std::iter::Sum for JitStats {
+    fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
+        iter.fold(Self::default(), |mut all, cpu| {
+            all.enabled |= cpu.enabled;
+            all.requested |= cpu.requested;
+            all.compiled += cpu.compiled;
+            all.live += cpu.live;
+            all.max_live += cpu.max_live;
+            all.freed += cpu.freed;
+            all.failed += cpu.failed;
+            all.compile_ms += cpu.compile_ms;
+            all.max_compile_ms = all.max_compile_ms.max(cpu.max_compile_ms);
+            all.bytes += cpu.bytes;
+            all
+        })
+    }
+}
+
 struct JitSlotEntry {
     epoch: u64,
     module: Option<Module>, // None = freed, restore original table entry
@@ -50,9 +68,36 @@ struct JitInner {
     stats: JitStats,
 }
 
-/// VM-wide shared JIT table synchronized across all kernel task `Store`s via `epoch`.
+#[derive(Default)]
+pub(crate) struct JitBudget {
+    attempts: usize,
+    input_bytes: usize,
+    native_bytes: usize,
+    instances: usize,
+}
+
+impl JitBudget {
+    fn accepts(&self, len: usize) -> bool {
+        len > 0
+            && len <= MAX_JIT_MODULE_BYTES
+            && self.attempts < 16_384
+            && len <= (32 << 20) - self.input_bytes
+            && self.instances < 65_536
+            && self.native_bytes < 128 << 20
+    }
+    fn instance(&mut self) -> bool {
+        if self.instances >= 65_536 {
+            return false;
+        }
+        self.instances += 1;
+        true
+    }
+}
+
+/// JIT table synchronized across one vCPU's kernel task `Store`s via `epoch`.
 pub struct SharedJitState {
     enabled: bool,
+    budget: Arc<Mutex<JitBudget>>,
     epoch: AtomicU64,
     inner: Mutex<JitInner>,
 }
@@ -67,8 +112,13 @@ pub struct TaskJitState {
 
 impl SharedJitState {
     pub fn new(enabled: bool) -> Self {
+        Self::with_budget(enabled, Arc::default())
+    }
+
+    pub(crate) fn with_budget(enabled: bool, budget: Arc<Mutex<JitBudget>>) -> Self {
         Self {
             enabled,
+            budget,
             epoch: AtomicU64::new(0),
             inner: Mutex::new(JitInner {
                 slots: HashMap::new(),
@@ -79,6 +129,10 @@ impl SharedJitState {
                 },
             }),
         }
+    }
+
+    pub(crate) fn accepts(&self, len: usize) -> bool {
+        self.enabled && self.budget.lock().unwrap().accepts(len)
     }
 
     pub fn stats(&self) -> JitStats {
@@ -135,8 +189,9 @@ impl SharedJitState {
                 Some(module) => {
                     // JIT is an optional speedup: if instantiation fails (e.g. Store instance cap),
                     // keep the safe interpreter fallback entry rather than trapping the kernel task.
-                    if let Ok(func) =
-                        instantiate_jit_module(&mut store, engine, memory, table, &module)
+                    if self.budget.lock().unwrap().instance()
+                        && let Ok(func) =
+                            instantiate_jit_module(&mut store, engine, memory, table, &module)
                     {
                         if !task_jit.saved_originals.contains_key(&slot)
                             && let Some(orig) = table.get(&mut store, idx)
@@ -144,6 +199,8 @@ impl SharedJitState {
                             task_jit.saved_originals.insert(slot, orig);
                         }
                         let _ = table.set(&mut store, idx, Ref::Func(Some(func)));
+                    } else if let Some(orig) = task_jit.saved_originals.remove(&slot) {
+                        let _ = table.set(&mut store, idx, orig);
                     }
                 }
                 None => {
@@ -172,6 +229,14 @@ impl SharedJitState {
         if !self.enabled {
             return -1;
         }
+        {
+            let mut budget = self.budget.lock().unwrap();
+            if !budget.accepts(wasm_bytes.len()) {
+                return -1;
+            }
+            budget.attempts += 1;
+            budget.input_bytes += wasm_bytes.len();
+        }
         let t0 = Instant::now();
         let res = (|| -> Result<()> {
             let table = task_jit
@@ -189,6 +254,15 @@ impl SharedJitState {
             self.sync_task(&mut store, engine, memory, task_jit)?;
 
             let module = Module::new(engine, wasm_bytes)?;
+            {
+                let mut budget = self.budget.lock().unwrap();
+                let image = module.image_range();
+                let bytes = (image.end as usize).saturating_sub(image.start as usize);
+                if bytes > (128 << 20) - budget.native_bytes || !budget.instance() {
+                    return Err(format_err!("guest JIT budget exhausted"));
+                }
+                budget.native_bytes += bytes;
+            }
             let func = instantiate_jit_module(&mut store, engine, memory, table, &module)?;
 
             if (flags & WARM_FLAG) != 0 {
@@ -307,4 +381,22 @@ fn instantiate_jit_module<T: 'static>(
     let inst = Instance::new(&mut store, module, &imports)?;
     inst.get_func(&mut store, "f")
         .ok_or_else(|| format_err!("jit module exports no function 'f'"))
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+    #[test]
+    fn vcpus_and_task_stores_share_cumulative_limits() {
+        let budget = Arc::new(Mutex::new(JitBudget::default()));
+        let first = SharedJitState::with_budget(true, budget.clone());
+        let second = SharedJitState::with_budget(true, budget.clone());
+        assert!(first.accepts(1));
+        budget.lock().unwrap().attempts = 16_384;
+        assert!(!second.accepts(1));
+        let mut budget = budget.lock().unwrap();
+        budget.instances = 65_535;
+        assert!(budget.instance());
+        assert!(!budget.instance());
+    }
 }

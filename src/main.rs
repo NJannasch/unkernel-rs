@@ -7,7 +7,10 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use unkernel_rs::cache::{DEFAULT_UNKERNEL_VERSION, default_cache_dir, prepare_artifacts};
+use unkernel_rs::cache::{
+    DEFAULT_UNKERNEL_VERSION, KernelCacheMode, default_cache_dir, list_cached_distro_images,
+    prepare_artifacts_for_cpus,
+};
 use unkernel_rs::{
     ApprovalDecision, AuditEvent, ExecOptions, MonitorConfig, MountSpec, NetConfig,
     SwitchAttachment, VirtualSwitch, Vm, VmConfig, VmSnapshot, open_audit_file, peak_rss_mib,
@@ -32,6 +35,10 @@ struct CommonVmArgs {
     #[arg(long, default_value_t = 128)]
     mem: u32,
 
+    /// Guest virtual CPUs (1..=16)
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=i64::from(unkernel_rs::host::MAX_VCPUS)))]
+    cpus: u32,
+
     /// Distro image name to boot (e.g. "alpine", "debian", or "none")
     #[arg(long, default_value = "alpine")]
     distro: String,
@@ -48,7 +55,7 @@ struct CommonVmArgs {
     #[arg(long)]
     bundle: Option<PathBuf>,
 
-    /// Override cache directory (defaults to ~/.cache/unkernel-rs)
+    /// Override the unkernel-rs artifact cache directory
     #[arg(long)]
     cache_dir: Option<PathBuf>,
 
@@ -60,9 +67,13 @@ struct CommonVmArgs {
     #[arg(long)]
     offline: bool,
 
-    /// Force recompiling the .cwasm AOT cache
+    /// Force recompilation of the guest kernel
     #[arg(long)]
     rebuild_cache: bool,
+
+    /// Compile the kernel from Wasm without reading or writing compiled code on disk
+    #[arg(long)]
+    no_disk_cache: bool,
 
     /// Disable Cranelift guest aarch64 JIT (run kwemu interpreter-only)
     #[arg(long)]
@@ -251,6 +262,7 @@ impl CommonVmArgs {
 
         Ok(VmConfig {
             memory_mib: self.mem,
+            cpus: self.cpus,
             distro: if self.distro == "none" {
                 None
             } else {
@@ -263,6 +275,7 @@ impl CommonVmArgs {
             unkernel_version: self.unkernel_version.clone(),
             offline: self.offline,
             rebuild_cache: self.rebuild_cache,
+            no_disk_cache: self.no_disk_cache,
             jit: !self.no_jit,
             mounts,
             data_disk: self.data_disk.clone(),
@@ -311,10 +324,17 @@ impl CommonVmArgs {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Download/verify unkernel.wasm + distro image and precompile the .cwasm AOT cache
+    /// Download and verify the kernel and distro image, then export compiled code
     Fetch {
         #[command(flatten)]
         vm: CommonVmArgs,
+    },
+
+    /// List locally cached distro images
+    Images {
+        /// Override the unkernel-rs artifact cache directory
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
     },
 
     /// Boot a disposable Linux VM, execute a command, and exit with its status code
@@ -383,6 +403,9 @@ enum Commands {
     Mcp {
         #[command(flatten)]
         vm: CommonVmArgs,
+        /// Directory for MCP snapshot filenames (defaults to snapshots under the cache directory)
+        #[arg(long)]
+        snapshot_dir: Option<PathBuf>,
     },
 
     /// Sandbox any third-party stdio MCP server (npx/uvx/python/node) inside an isolated VM
@@ -544,6 +567,7 @@ fn run() -> Result<i32> {
     let cli = Cli::parse();
     match cli.command {
         Commands::Fetch { vm } => cmd_fetch(vm),
+        Commands::Images { cache_dir } => cmd_images(cache_dir),
         Commands::Exec {
             vm,
             user,
@@ -560,9 +584,9 @@ fn run() -> Result<i32> {
         ),
         Commands::Shell { vm, user, cwd } => cmd_shell(vm, user, cwd),
         Commands::Serve { vm } => cmd_serve(vm),
-        Commands::Mcp { vm } => {
+        Commands::Mcp { vm, snapshot_dir } => {
             let cfg = vm.to_vm_config()?;
-            unkernel_rs::run_mcp_stdio(cfg)?;
+            unkernel_rs::mcp::run_mcp_stdio_in(cfg, snapshot_dir)?;
             Ok(0)
         }
         Commands::WrapMcp {
@@ -606,7 +630,7 @@ fn cmd_fetch(args: CommonVmArgs) -> Result<i32> {
     } else {
         Some(args.distro.as_str())
     };
-    let art = prepare_artifacts(
+    let art = prepare_artifacts_for_cpus(
         &engine,
         args.bundle.as_deref(),
         distro,
@@ -615,25 +639,58 @@ fn cmd_fetch(args: CommonVmArgs) -> Result<i32> {
         &args.unkernel_version,
         args.offline,
         true,
-        args.rebuild_cache,
+        KernelCacheMode::from_options(args.rebuild_cache, args.no_disk_cache),
+        args.cpus,
     )?;
 
     println!(
         "Ready ({}) in {} ms\n  cache_dir: {}\n  cwasm:     {}\n  distro:    {}\n  initrd:    {} KiB",
         if art.from_cwasm_cache {
-            "cached .cwasm"
+            "reused compiled kernel"
         } else {
-            "compiled & cached .cwasm"
+            "compiled kernel"
         },
         art.load_ms,
         art.cache_dir.display(),
-        art.cwasm_path.display(),
+        if args.no_disk_cache {
+            "disabled".into()
+        } else {
+            art.cwasm_path.display().to_string()
+        },
         art.distro_path
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "none".into()),
         art.initrd.len() / 1024
     );
+    Ok(0)
+}
+
+fn cmd_images(cache_dir: Option<PathBuf>) -> Result<i32> {
+    let cache_root = cache_dir.unwrap_or_else(default_cache_dir);
+    let images = list_cached_distro_images(&cache_root)?;
+    let mut out = io::stdout().lock();
+    writeln!(out, "Cache directory {}", cache_root.display())?;
+    if images.is_empty() {
+        writeln!(out, "No cached distro images found.")?;
+        return Ok(0);
+    }
+
+    writeln!(
+        out,
+        "\n{:<16} {:<24} {:>10}  PATH",
+        "IMAGE", "RELEASE", "SIZE (MiB)"
+    )?;
+    for image in images {
+        let name = image.path.file_name().unwrap_or_default().to_string_lossy();
+        let size_mib = image.size_bytes as f64 / 1_048_576.0;
+        writeln!(
+            out,
+            "{name:<16} {:<24} {size_mib:>10.1}  {}",
+            image.release,
+            image.path.display()
+        )?;
+    }
     Ok(0)
 }
 
@@ -1335,7 +1392,7 @@ fn cmd_bench(vm_args: CommonVmArgs, json: bool) -> Result<i32> {
         println!(
             "Module load ({}):  {} ms",
             if timings_jit.from_cwasm_cache {
-                "cached .cwasm"
+                "reused compiled kernel"
             } else {
                 "Cranelift AOT"
             },
@@ -1430,28 +1487,9 @@ fn cmd_lab(
         switch.attach_pcap(file)?;
     }
 
-    // Warm the AOT .cwasm cache once before parallel node boots so concurrent nodes share it cleanly.
+    // Compile once so the parallel node boots can use the process-local cache.
     let base_cfg = vm_args.to_vm_config()?;
-    {
-        let mut wt_cfg = Config::new();
-        wt_cfg.wasm_threads(true);
-        wt_cfg.shared_memory(true);
-        wt_cfg.wasm_simd(true);
-        wt_cfg.epoch_interruption(true);
-        let engine = Engine::new(&wt_cfg)?;
-        let cache_root = base_cfg.cache_dir.clone().unwrap_or_else(default_cache_dir);
-        let _ = prepare_artifacts(
-            &engine,
-            base_cfg.bundle_file.as_deref(),
-            base_cfg.distro.as_deref(),
-            base_cfg.distro_file.as_deref(),
-            &cache_root,
-            &base_cfg.unkernel_version,
-            base_cfg.offline,
-            base_cfg.rebuild_cache,
-            json_mode,
-        )?;
-    }
+    Vm::preload(&base_cfg)?;
 
     // Build shared /etc/hosts block for all lab nodes
     let mut identities: Vec<(String, [u8; 6], [u8; 4])> = Vec::with_capacity(names.len());

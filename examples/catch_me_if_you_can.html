@@ -318,7 +318,7 @@
       </div>
 
       <div id="token-warn" class="token-warn">
-        Blue Team actions require the host token. Open the Blue URL printed in the server terminal (<code>/blue?token=...</code>) or enter it:
+        Blue Team actions require the host token. Open the Blue URL printed in the server terminal (<code>/blue#token=...</code>) or enter it:
         <input id="manual-token" type="password" placeholder="blue token" style="margin-left:6px;padding:3px 6px;background:#0a0d14;color:#fff;border:1px solid var(--border);border-radius:4px;font-family:var(--mono)" />
         <button id="btn-save-token" class="btn btn-blue" style="margin-left:4px">Unlock</button>
       </div>
@@ -367,11 +367,11 @@
   document.getElementById("nav-red").classList.toggle("active-red", mode === "red");
   document.getElementById("nav-blue").classList.toggle("active", mode === "blue");
 
-  const params = new URLSearchParams(window.location.search);
+  const params = new URLSearchParams(window.location.hash.slice(1));
   let blueToken = params.get("token") || "";
   if (blueToken) {
-    document.getElementById("nav-blue").href = "/blue?token=" + encodeURIComponent(blueToken);
-    document.getElementById("nav-split").href = "/?token=" + encodeURIComponent(blueToken);
+    document.getElementById("nav-blue").href = "/blue#token=" + encodeURIComponent(blueToken);
+    document.getElementById("nav-split").href = "/#token=" + encodeURIComponent(blueToken);
   }
 
   let activeFilter = "all";
@@ -618,10 +618,6 @@
     if (!r.ok) return;
     const st = await r.json();
     serverFlags = st.flags || {};
-    if (st.auto_blue_token && !blueToken && mode !== "red") {
-      blueToken = st.auto_blue_token;
-      $("nav-blue").href = "/blue?token=" + encodeURIComponent(blueToken);
-    }
     if (mode !== "red" && st.requires_blue_token && !blueToken) {
       $("token-warn").style.display = "block";
     } else {
@@ -641,13 +637,43 @@
     }
   }
 
-  function connectSse() {
-    const es = new EventSource("/api/events");
-    es.onopen = () => { $("pill-sse").textContent = "SSE: LIVE"; $("pill-sse").style.color = "var(--green)"; };
-    es.onerror = () => { $("pill-sse").textContent = "SSE: RECONNECTING"; $("pill-sse").style.color = "var(--amber)"; };
-    es.onmessage = (msg) => {
+  let eventSession;
+  async function connectSse() {
+    if (eventSession) eventSession.abort();
+    if (!blueToken || mode === "red") return;
+    const session = new AbortController();
+    eventSession = session;
+    try {
+      const res = await fetch("/api/events", { headers: blueHeaders(), signal: session.signal });
+      if (!res.ok) throw new Error(String(res.status));
+      $("pill-sse").textContent = "SSE: LIVE";
+      $("pill-sse").style.color = "var(--green)";
+      const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+      let pending = "";
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        pending += value;
+        let end;
+        while ((end = pending.indexOf("\n\n")) !== -1) {
+          const line = pending.slice(0, end);
+          pending = pending.slice(end + 2);
+          if (line.startsWith("data: ")) onEvent(line.slice(6));
+        }
+      }
+    } catch (error) {
+      if (session.signal.aborted) return;
+      if (error.message === "403") { $("token-warn").style.display = "block"; return; }
+    }
+    if (!session.signal.aborted) {
+      $("pill-sse").textContent = "SSE: RECONNECTING";
+      setTimeout(() => { if (!session.signal.aborted) connectSse(); }, 2000);
+    }
+  }
+
+  function onEvent(line) {
       let data;
-      try { data = JSON.parse(msg.data); } catch { return; }
+      try { data = JSON.parse(line); } catch { return; }
       if (data.kind === "audit") {
         const ev = data.payload;
         allEvents.push(ev);
@@ -682,7 +708,6 @@
         allEvents.push(data.payload);
         appendAuditRow(data.payload);
       }
-    };
   }
 
   // Red team command runner
@@ -806,6 +831,7 @@
   };
   $("btn-save-token").onclick = () => {
     blueToken = $("manual-token").value.trim();
+    connectSse();
     $("token-warn").style.display = "none";
     refreshState();
   };
@@ -820,7 +846,7 @@
 
   $("btn-copy-links").onclick = async () => {
     const origin = window.location.origin;
-    const txt = "Red Team: " + origin + "/red\nBlue Team: " + origin + "/blue" + (blueToken ? "?token=" + blueToken : "");
+    const txt = "Red Team: " + origin + "/red\nBlue Team: " + origin + "/blue" + (blueToken ? "#token=" + blueToken : "");
     try {
       await navigator.clipboard.writeText(txt);
       $("btn-copy-links").textContent = "Copied!";

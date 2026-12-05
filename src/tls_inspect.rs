@@ -35,12 +35,13 @@ use rustls::{
     ClientConfig, ClientConnection, DigitallySignedStruct, RootCertStore, ServerConfig,
     ServerConnection, SignatureScheme,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Cursor, Read, Write};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use wasmtime::{Result, SharedMemory, format_err};
 
 // ---------------------------------------------------------------------------
@@ -453,7 +454,14 @@ impl TlsRecordFramer {
 }
 
 /// Shared host context for Method 1 VMI `SharedMemory` TLS key extraction.
+struct ScanBudget {
+    window: Instant,
+    attempts: usize,
+    cursor: usize,
+}
+
 pub struct VmiTlsContext {
+    scans: Mutex<ScanBudget>,
     memory: SharedMemory,
     memory_bytes: usize,
     keylog_file: Option<Arc<Mutex<File>>>,
@@ -466,22 +474,59 @@ impl VmiTlsContext {
         keylog_file: Option<Arc<Mutex<File>>>,
     ) -> Arc<Self> {
         Arc::new(Self {
+            scans: Mutex::new(ScanBudget {
+                window: Instant::now(),
+                attempts: 0,
+                cursor: 0,
+            }),
             memory,
             memory_bytes,
             keylog_file,
         })
     }
 
-    fn snapshot_memory(&self) -> Vec<u8> {
-        let data = self.memory.data();
-        let len = self.memory_bytes.min(data.len());
-        let mut out = vec![0u8; len];
-        for (i, b) in out.iter_mut().enumerate() {
-            unsafe {
-                *b = AtomicU8::from_ptr(data[i].get()).load(Ordering::Relaxed);
+    // Admit at most one scan at a time across every connection and both directions.
+    fn admit(&self) -> Option<std::sync::MutexGuard<'_, ScanBudget>> {
+        let mut budget = self.scans.try_lock().ok()?;
+        if budget.window.elapsed() >= Duration::from_secs(2) {
+            budget.window = Instant::now();
+            budget.attempts = 0;
+        }
+        if budget.attempts >= 6 {
+            return None;
+        }
+        budget.attempts += 1;
+        Some(budget)
+    }
+
+    fn random_locations(
+        &self,
+        random: &[u8; 32],
+        budget: &mut ScanBudget,
+        deadline: Instant,
+    ) -> Vec<usize> {
+        const CHUNK: usize = 1 << 20;
+        let size = self.memory_bytes.min(self.memory.data().len());
+        let mut found = Vec::new();
+        let mut visited = 0;
+        while visited < size.min(128 << 20) && Instant::now() < deadline {
+            let at = budget.cursor;
+            let Some(buf) = self.read_slice(at, CHUNK + 31) else {
+                break;
+            };
+            let take = CHUNK.min(size - at);
+            found.extend(
+                match_offsets(&buf, random, 32 - found.len())
+                    .into_iter()
+                    .map(|pos| at + pos),
+            );
+            budget.cursor = (at + take) % size;
+            visited += take;
+            if found.len() == 32 {
+                break;
             }
         }
-        out
+        found
     }
 
     fn read_slice(&self, addr: usize, len: usize) -> Option<Vec<u8>> {
@@ -525,6 +570,10 @@ fn hex_lower(bytes: &[u8]) -> String {
 
 /// Find all byte offsets in `haystack` equal to the 32-byte `needle` using a fast 8-byte prefilter.
 pub fn find_32byte_matches(haystack: &[u8], needle: &[u8; 32]) -> Vec<usize> {
+    match_offsets(haystack, needle, usize::MAX)
+}
+
+fn match_offsets(haystack: &[u8], needle: &[u8; 32], cap: usize) -> Vec<usize> {
     let mut hits = Vec::new();
     if haystack.len() < 32 {
         return hits;
@@ -538,6 +587,9 @@ pub fn find_32byte_matches(haystack: &[u8], needle: &[u8; 32]) -> Vec<usize> {
             let cand8 = u64::from_ne_bytes(haystack[i..i + 8].try_into().unwrap());
             if cand8 == first8 && &haystack[i..i + 32] == needle {
                 hits.push(i);
+                if hits.len() == cap {
+                    break;
+                }
                 i += 32;
                 continue;
             }
@@ -597,7 +649,7 @@ fn aes_sub_word(w: u32) -> u32 {
 pub fn scan_aes_key_schedules(mem: &[u8], key_len: usize) -> Vec<(usize, Vec<u8>)> {
     let mut found = Vec::new();
     let sched_bytes = if key_len == 16 { 176 } else { 240 };
-    if mem.len() < sched_bytes {
+    if !matches!(key_len, 16 | 32) || mem.len() < sched_bytes {
         return found;
     }
     let nk = key_len / 4; // 4 or 8
@@ -653,6 +705,9 @@ pub fn scan_aes_key_schedules(mem: &[u8], key_len: usize) -> Vec<(usize, Vec<u8>
                     key.extend_from_slice(&read_w(idx).to_be_bytes());
                 }
                 found.push((off, key));
+                if found.len() == 32 {
+                    return found;
+                }
                 break;
             }
         }
@@ -798,10 +853,13 @@ impl VmiTlsInspector {
         let Some(cipher) = CipherKind::from_suite(sinfo.cipher_suite) else {
             return;
         };
+        let ctx = self.ctx.clone();
+        let Some(mut budget) = ctx.admit() else {
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_millis(750);
         self.tx_scan_attempts += 1;
-
-        let mem = self.ctx.snapshot_memory();
-        let hits = find_32byte_matches(&mem, &client_random);
+        let hits = ctx.random_locations(&client_random, &mut budget, deadline);
         if !hits.is_empty() {
             self.client_random_addrs = hits.clone();
         }
@@ -809,14 +867,21 @@ impl VmiTlsInspector {
         // Pass 1: Search around every `client_random` match for TLS 1.3 client_app_traffic_secret
         // or TLS 1.2 master_secret
         for &cr_addr in &hits {
-            let win_start = cr_addr.saturating_sub(4096) & !3;
-            let win_end = (cr_addr + 16_384).min(mem.len());
+            let base = cr_addr.saturating_sub(4096) & !3;
+            let Some(mem) = ctx.read_slice(base, 20_480) else {
+                continue;
+            };
+            let win_start = 0;
+            let win_end = mem.len();
             if sinfo.is_tls13 {
                 let sec_len = cipher.hash_len();
                 if win_end < win_start + sec_len {
                     continue;
                 }
                 for pos in (win_start..=(win_end - sec_len)).step_by(4) {
+                    if pos % 64 == 0 && Instant::now() >= deadline {
+                        return;
+                    }
                     let cand = &mem[pos..pos + sec_len];
                     if is_trivial_slice(cand) {
                         continue;
@@ -828,7 +893,7 @@ impl VmiTlsInspector {
                         {
                             self.ctx
                                 .write_keylog("CLIENT_TRAFFIC_SECRET_0", &client_random, cand);
-                            self.tx_secret_addr = Some(pos);
+                            self.tx_secret_addr = Some(base + pos);
                             let mut active = tk;
                             active.seq = 1;
                             if !plain.is_empty() {
@@ -854,6 +919,9 @@ impl VmiTlsInspector {
                     continue;
                 }
                 for pos in (win_start..=(win_end - 48)).step_by(4) {
+                    if pos % 64 == 0 && Instant::now() >= deadline {
+                        return;
+                    }
                     let cand = &mem[pos..pos + 48];
                     if is_trivial_slice(cand) {
                         continue;
@@ -870,7 +938,7 @@ impl VmiTlsInspector {
                             if let Some((_, plain)) = c_tk.decrypt_record_at(hdr, payload, try_seq)
                             {
                                 self.ctx.write_keylog("CLIENT_RANDOM", &client_random, cand);
-                                self.tx_secret_addr = Some(pos);
+                                self.tx_secret_addr = Some(base + pos);
                                 let mut active_tx = c_tk;
                                 active_tx.seq = try_seq + 1;
                                 if !plain.is_empty() {
@@ -896,6 +964,10 @@ impl VmiTlsInspector {
             }
         }
 
+        let base = (self.tx_scan_attempts as usize - 1) * (1 << 20);
+        let Some(mem) = ctx.read_slice(base, (1 << 20) + 32_768) else {
+            return;
+        };
         // Pass 2: Fallback FindAES expanded round-key schedule scanner (for Go/rustls wiping client_random)
         if matches!(
             cipher,
@@ -911,6 +983,9 @@ impl VmiTlsInspector {
                     continue;
                 }
                 for iv_pos in (win_start..=(win_end - iv_len)).step_by(4) {
+                    if iv_pos % 64 == 0 && Instant::now() >= deadline {
+                        return;
+                    }
                     let mut iv = [0u8; 12];
                     iv[..iv_len].copy_from_slice(&mem[iv_pos..iv_pos + iv_len]);
                     if is_trivial_slice(&iv[..iv_len]) {
@@ -929,7 +1004,7 @@ impl VmiTlsInspector {
                             if let Some((ct, plain)) = tk.decrypt_record_at(hdr, payload, try_seq)
                                 && ct == 0x17
                             {
-                                self.tx_secret_addr = Some(k_off);
+                                self.tx_secret_addr = Some(base + k_off);
                                 let mut active = tk;
                                 active.seq = try_seq + 1;
                                 if !plain.is_empty() {
@@ -952,7 +1027,7 @@ impl VmiTlsInspector {
                 }
             }
         }
-        // Pass 3: Parallel high-entropy TLS 1.3 `traffic_secret` full-RAM fallback scanner.
+        // Use the remaining scan window and deadline for TLS 1.3 traffic secrets.
         // Recovers `client_application_traffic_secret_0` even when the runtime's allocator places
         // `traffic_secret` far from `client_random` (e.g. Go `crypto/tls` size-class `mspan`s,
         // `rustls`) — works for AES-128-GCM, AES-256-GCM, AND ChaCha20-Poly1305!
@@ -972,11 +1047,11 @@ impl VmiTlsInspector {
                 }
             };
             if let Some((pos, rec_idx, seq_hit, secret, tk, plain)) =
-                scan_high_entropy_tls13_secret(&mem, cipher, &targets, &[0])
+                scan_high_entropy_tls13_secret(&mem, cipher, &targets, &[0], deadline)
             {
                 self.ctx
                     .write_keylog("CLIENT_TRAFFIC_SECRET_0", &client_random, &secret);
-                self.tx_secret_addr = Some(pos);
+                self.tx_secret_addr = Some(base + pos);
                 let mut active = tk;
                 active.seq = seq_hit + 1;
                 if !plain.is_empty() {
@@ -1009,6 +1084,11 @@ impl VmiTlsInspector {
         let Some(cipher) = CipherKind::from_suite(sinfo.cipher_suite) else {
             return;
         };
+        let ctx = self.ctx.clone();
+        let Some(_budget) = ctx.admit() else {
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_millis(750);
         self.rx_scan_attempts += 1;
 
         let sec_len = cipher.hash_len();
@@ -1050,6 +1130,9 @@ impl VmiTlsInspector {
                 continue;
             }
             for pos in (0..=(buf.len() - sec_len)).step_by(4) {
+                if pos % 64 == 0 && Instant::now() >= deadline {
+                    return;
+                }
                 let cand = &buf[pos..pos + sec_len];
                 if is_trivial_slice(cand) {
                     continue;
@@ -1089,9 +1172,18 @@ impl VmiTlsInspector {
 
         // Pass 3 fallback for RX if server_app_traffic_secret landed on a distant Go/Rust heap page
         if self.rx_scan_attempts <= 2 {
-            let mem = self.ctx.snapshot_memory();
+            let base = self.tx_secret_addr.unwrap_or(0) & !((1 << 20) - 1);
+            let Some(mem) = ctx.read_slice(base, (1 << 20) + 32_768) else {
+                return;
+            };
             if let Some((_pos, rec_idx, seq_hit, secret, tk, plain)) =
-                scan_high_entropy_tls13_secret(&mem, cipher, &rx_targets, &[0, 1, 2, 3, 4])
+                scan_high_entropy_tls13_secret(
+                    &mem,
+                    cipher,
+                    &rx_targets,
+                    &[0, 1, 2, 3, 4],
+                    deadline,
+                )
             {
                 self.ctx
                     .write_keylog("SERVER_TRAFFIC_SECRET_0", &client_random, &secret);
@@ -1169,7 +1261,7 @@ type FramedRecord = ([u8; 5], Vec<u8>);
 type RecordRef<'a> = (usize, &'a FramedRecord);
 type SecretScanHit = (usize, usize, u64, Vec<u8>, TrafficKey, Vec<u8>);
 
-/// Parallel full-RAM fallback scanner for TLS 1.3 `application_traffic_secret_0`.
+/// Search a bounded memory window for TLS 1.3 `application_traffic_secret_0`.
 /// Searches 32-byte aligned slots first (Go 32B `mspan`s), then +16 (Go 48B `mspan`s & 16B allocs),
 /// then +8 (8B-aligned struct fields), stopping immediately across all worker threads on first match.
 fn scan_high_entropy_tls13_secret(
@@ -1177,6 +1269,7 @@ fn scan_high_entropy_tls13_secret(
     cipher: CipherKind,
     targets: &[RecordRef<'_>],
     seqs: &[u64],
+    deadline: Instant,
 ) -> Option<SecretScanHit> {
     let sec_len = cipher.hash_len();
     if mem.len() < sec_len || targets.is_empty() {
@@ -1189,6 +1282,9 @@ fn scan_high_entropy_tls13_secret(
     let chunk_size = (max_pos / n_threads).max(4096) & !31;
 
     for &(phase_off, stride) in &[(0usize, 32usize), (16, 32), (8, 16)] {
+        if Instant::now() >= deadline {
+            break;
+        }
         let found = AtomicBool::new(false);
         let hit: Mutex<Option<SecretScanHit>> = Mutex::new(None);
 
@@ -1213,7 +1309,9 @@ fn scan_high_entropy_tls13_secret(
                     let mut iter_count = 0u32;
                     while pos <= end {
                         iter_count = iter_count.wrapping_add(1);
-                        if (iter_count & 1023) == 0 && found_ref.load(Ordering::Relaxed) {
+                        if iter_count % 8 == 1
+                            && (found_ref.load(Ordering::Relaxed) || Instant::now() >= deadline)
+                        {
                             return;
                         }
                         let cand = &mem[pos..pos + sec_len];
@@ -1300,12 +1398,18 @@ impl ServerCertVerifier for InsecureLabCertVerifier {
 }
 
 /// Ephemeral per-VM Root CA and leaf certificate cache for transparent host-side `--mitm-tls`.
+#[derive(Default)]
+struct LeafCache {
+    configs: HashMap<String, (Instant, Arc<ServerConfig>)>,
+    issued: VecDeque<Instant>,
+}
+
 pub struct MitmCa {
     ca_cert_pem: String,
     ca_cert_der: CertificateDer<'static>,
     ca_cert: Certificate,
     ca_key: KeyPair,
-    leaf_cache: Mutex<HashMap<String, Arc<ServerConfig>>>,
+    leaf_cache: Mutex<LeafCache>,
     upstream_client_config: Arc<ClientConfig>,
     crypto_provider: Arc<CryptoProvider>,
 }
@@ -1353,7 +1457,7 @@ impl MitmCa {
             ca_cert_der,
             ca_cert,
             ca_key,
-            leaf_cache: Mutex::new(HashMap::new()),
+            leaf_cache: Mutex::default(),
             upstream_client_config: Arc::new(client_cfg),
             crypto_provider: provider,
         }))
@@ -1365,11 +1469,36 @@ impl MitmCa {
     }
 
     pub fn server_config_for(&self, host_or_ip: &str) -> Result<Arc<ServerConfig>> {
+        if host_or_ip.is_empty()
+            || host_or_ip.len() > 253
+            || ServerName::try_from(host_or_ip).is_err()
         {
-            let cache = self.leaf_cache.lock().unwrap();
-            if let Some(cfg) = cache.get(host_or_ip) {
-                return Ok(cfg.clone());
-            }
+            return Err(format_err!("invalid TLS server name"));
+        }
+        let name = host_or_ip.to_ascii_lowercase();
+        let now = Instant::now();
+        let mut cache = self.leaf_cache.lock().unwrap();
+        cache
+            .configs
+            .retain(|_, (time, _)| now.duration_since(*time) < Duration::from_secs(3600));
+        if let Some((_, config)) = cache.configs.get(&name) {
+            return Ok(config.clone());
+        }
+        cache
+            .issued
+            .retain(|t| now.duration_since(*t) < Duration::from_secs(60));
+        if cache.issued.len() >= 32 {
+            return Err(format_err!("TLS certificate issuance rate exceeded"));
+        }
+        cache.issued.push_back(now);
+        if cache.configs.len() >= 128
+            && let Some(oldest) = cache
+                .configs
+                .iter()
+                .min_by_key(|(_, (t, _))| *t)
+                .map(|(n, _)| n.clone())
+        {
+            cache.configs.remove(&oldest);
         }
 
         let leaf_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
@@ -1403,10 +1532,7 @@ impl MitmCa {
         srv_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
         let srv_cfg = Arc::new(srv_cfg);
 
-        self.leaf_cache
-            .lock()
-            .unwrap()
-            .insert(host_or_ip.to_string(), srv_cfg.clone());
+        cache.configs.insert(name, (now, srv_cfg.clone()));
         Ok(srv_cfg)
     }
 
@@ -1554,6 +1680,38 @@ impl MitmSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn certificate_budget_reuses_existing_names_at_capacity() -> Result<()> {
+        let ca = MitmCa::generate(false)?;
+        let first = ca.server_config_for("one.example")?;
+        ca.leaf_cache
+            .lock()
+            .unwrap()
+            .issued
+            .resize(32, Instant::now());
+        assert!(Arc::ptr_eq(&first, &ca.server_config_for("ONE.EXAMPLE")?));
+        assert!(ca.server_config_for("two.example").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn simultaneous_inspectors_share_one_scan_budget() -> Result<()> {
+        let mut config = wasmtime::Config::new();
+        config.wasm_threads(true).shared_memory(true);
+        let engine = wasmtime::Engine::new(&config)?;
+        let memory = SharedMemory::new(&engine, wasmtime::MemoryType::shared(1, 1))?;
+        let ctx = VmiTlsContext::new(memory, 65536, None);
+        let held = ctx.admit().unwrap();
+        assert!(ctx.admit().is_none());
+        drop(held);
+        for _ in 1..6 {
+            assert!(ctx.admit().is_some());
+        }
+        assert!(ctx.admit().is_none());
+        Ok(())
+    }
+
     use wasmtime::{Config, Engine, MemoryType};
 
     fn make_tls13_record(
