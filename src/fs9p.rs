@@ -4712,6 +4712,7 @@ mod tests {
         server.add_export_with_cow(host.path(), "/work", false, Some(layer))?;
         let mut snap = server.snapshot_workspace("/work")?;
         drop(server);
+        drop(vsock);
 
         snap.root = None;
         let diff = snap.diff();
