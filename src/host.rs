@@ -3801,6 +3801,7 @@ impl Vm {
             }
         }
         self.state.stop_workers(0);
+        self.vsock.wait_handlers(Duration::from_millis(500));
         for (_, stream) in self.state.console_clients.lock().unwrap().drain(..) {
             let _ = stream.shutdown(std::net::Shutdown::Both);
         }

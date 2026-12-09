@@ -136,19 +136,35 @@ pub struct WorkspaceSnapshot {
 
 impl WorkspaceSnapshot {
     pub(crate) fn bind_local_root(&mut self) -> io::Result<()> {
-        self.root = if self.host_root.as_os_str().is_empty() {
-            None
+        if self.host_root.as_os_str().is_empty() {
+            self.root = None;
         } else {
-            Some(Arc::new(Dir::open_ambient_dir(
-                &self.host_root,
-                cap_tempfile::ambient_authority(),
-            )?))
-        };
+            let dir = Dir::open_ambient_dir(&self.host_root, cap_tempfile::ambient_authority())?;
+            #[cfg(not(windows))]
+            {
+                self.root = Some(Arc::new(dir));
+            }
+            #[cfg(windows)]
+            {
+                drop(dir);
+                self.root = None;
+            }
+        }
         Ok(())
     }
 
     pub fn diff(&self) -> WorkspaceDiff {
-        self.layer.diff(self.root.as_ref(), &self.guest_path)
+        if let Some(root) = &self.root {
+            return self.layer.diff(Some(root), &self.guest_path);
+        }
+        let tmp_root = if self.host_root.as_os_str().is_empty() {
+            None
+        } else {
+            Dir::open_ambient_dir(&self.host_root, cap_tempfile::ambient_authority())
+                .ok()
+                .map(Arc::new)
+        };
+        self.layer.diff(tmp_root.as_ref(), &self.guest_path)
     }
 }
 
@@ -1394,13 +1410,15 @@ impl WorkspaceCommit {
                 None
             }
         };
+        #[cfg(unix)]
         if let Err(err) = path.rename(&backup) {
-            #[cfg(unix)]
             if let Some((dir_file, orig)) = restore_mode {
                 let _ = dir_file.set_permissions(orig);
             }
             return Err(err);
         }
+        #[cfg(not(unix))]
+        path.rename(&backup)?;
         #[cfg(unix)]
         if let Some((dir_file, orig)) = restore_mode {
             self.undo.push(WorkspaceUndo::RestoreMode(dir_file, orig));
@@ -1755,7 +1773,10 @@ impl P9Server {
         let (exp, cow) = self.find_cow_export(guest_path)?;
         Ok(WorkspaceSnapshot {
             host_root: exp.host_root.clone(),
+            #[cfg(not(windows))]
             root: Some(exp.root.clone()),
+            #[cfg(windows)]
+            root: None,
             guest_path: exp.guest_path.clone(),
             layer: cow.lock().unwrap().clone(),
         })
@@ -1769,7 +1790,10 @@ impl P9Server {
             if let Some(cow) = &exp.cow {
                 out.push(WorkspaceSnapshot {
                     host_root: exp.host_root.clone(),
+                    #[cfg(not(windows))]
                     root: Some(exp.root.clone()),
+                    #[cfg(windows)]
+                    root: None,
                     guest_path: exp.guest_path.clone(),
                     layer: cow.lock().unwrap().clone(),
                 });
@@ -4130,6 +4154,7 @@ mod tests {
         session.handle(exports, TLCREATE, 1, &w.buf[HDR_LEN..])
     }
 
+    #[cfg(unix)]
     fn p9_mkdir(
         session: &mut P9ConnSession,
         exports: &Mutex<HashMap<String, Arc<ExportSpec>>>,
@@ -4652,6 +4677,52 @@ mod tests {
             p9_attach(&mut s2, &server.exports, 1, &exp.name).err(),
             Some(EACCES)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_snapshot_diff_works_without_pinned_root_handle() -> Result<()> {
+        let host = tempfile::tempdir()?;
+        fs::write(host.path().join("existing.txt"), b"before")?;
+        fs::write(host.path().join("deleted.txt"), b"gone")?;
+
+        let mut layer = CowLayer::default();
+        layer.entries.insert(
+            "created.txt".into(),
+            CowEntry::File {
+                data: CowFile::default(),
+                mode: 0o644,
+                mtime: 0,
+            },
+        );
+        layer.entries.insert(
+            "existing.txt".into(),
+            CowEntry::File {
+                data: CowFile::default(),
+                mode: 0o644,
+                mtime: 0,
+            },
+        );
+        layer
+            .entries
+            .insert("deleted.txt".into(), CowEntry::Whiteout);
+
+        let vsock = VsockHost::new(Arc::new(|| {}));
+        let server = P9Server::attach(&vsock, None);
+        server.add_export_with_cow(host.path(), "/work", false, Some(layer))?;
+        let mut snap = server.snapshot_workspace("/work")?;
+        drop(server);
+
+        snap.root = None;
+        let diff = snap.diff();
+        assert_eq!(diff.guest_path, "/work");
+        assert_eq!(diff.created, vec!["created.txt".to_string()]);
+        assert_eq!(diff.modified, vec!["existing.txt".to_string()]);
+        assert_eq!(diff.deleted, vec!["deleted.txt".to_string()]);
+
+        // Calling diff() must not pin any long-lived handle to host.path().
+        host.close()?;
+        drop(snap);
         Ok(())
     }
 }

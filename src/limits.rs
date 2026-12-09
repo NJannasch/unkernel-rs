@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 /// A permit stays with its worker until the worker actually exits.
 #[derive(Default)]
@@ -14,6 +15,13 @@ impl Workers {
             })
             .ok()?;
         Some(WorkerPermit(self.clone()))
+    }
+
+    pub(crate) fn wait_zero(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while self.0.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 

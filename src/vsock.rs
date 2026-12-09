@@ -439,6 +439,11 @@ impl VsockHost {
         }
     }
 
+    /// Wait briefly during host teardown for listener handler threads to release resources.
+    pub(crate) fn wait_handlers(&self, timeout: Duration) {
+        self.handlers.wait_zero(timeout);
+    }
+
     fn queue_to_guest(&self, pkt: Vec<u8>) -> bool {
         {
             let mut st = self.state.lock().unwrap();
