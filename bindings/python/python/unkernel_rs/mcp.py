@@ -42,7 +42,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         "--publish",
         action="append",
         default=[],
-        help="Forward host TCP port into guest ([HOST_IP:]HOST_PORT:GUEST_PORT; implies --net)",
+        help="Forward host TCP port into guest ([HOST_IP:]HOST_PORT:GUEST_PORT; keeps outbound egress blocked unless --net is set)",
     )
     parser.add_argument(
         "--vmi-tls",

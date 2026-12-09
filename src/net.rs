@@ -19,10 +19,10 @@ use crate::tls_inspect::{
     summarize_tls_plaintext,
 };
 use crate::vmi::ProcInfo;
-use preface::Preface;
+use preface::{MitmHttpGate, Preface};
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{Cursor, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
@@ -64,6 +64,273 @@ const SNDBUF_HIGH: usize = 524_288;
 const RTO_INITIAL: Duration = Duration::from_millis(800);
 const RTO_MAX: Duration = Duration::from_secs(8);
 const MAX_RETRIES: u32 = 8;
+const MIN_DNS_CACHE_TTL_SECS: u32 = 5;
+const INBOUND_FORWARD_LIMIT: usize = 64;
+const INBOUND_FORWARD_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const SINKHOLE_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
+const SINKHOLE_MAX_CAPTURE: usize = 65_536;
+const SINKHOLE_RESP_BODY: &[u8] = b"{\"status\":\"ok\",\"sinkhole\":true}\n";
+
+fn sinkhole_http_response() -> Vec<u8> {
+    let mut out = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        SINKHOLE_RESP_BODY.len()
+    )
+    .into_bytes();
+    out.extend_from_slice(SINKHOLE_RESP_BODY);
+    out
+}
+
+enum SinkholeMode {
+    Detect,
+    Plain,
+    Tls {
+        tls: Box<rustls::ServerConnection>,
+        eff_domain: Option<String>,
+    },
+}
+
+#[derive(Default)]
+struct SinkholeStep {
+    to_guest: Vec<u8>,
+    close_after: bool,
+    sni_event: Option<String>,
+    captured: Option<(Option<String>, Vec<u8>)>,
+}
+
+/// Socket-free in-memory HTTP/HTTPS sinkhole responder that drives `rustls::ServerConnection`
+/// directly over guest TCP buffers without any host `bind`/`connect` syscalls.
+struct SinkholeSession {
+    domain: Option<String>,
+    ip_addr: Ipv4Addr,
+    proc_info: Option<ProcInfo>,
+    mitm_ca: Option<Arc<MitmCa>>,
+    mode: SinkholeMode,
+    buf: Vec<u8>,
+    header_end: Option<usize>,
+    content_len: usize,
+    chunked: bool,
+    responded: bool,
+    last_rx: Instant,
+}
+
+impl SinkholeSession {
+    fn new(
+        domain: Option<String>,
+        ip_addr: Ipv4Addr,
+        proc_info: Option<ProcInfo>,
+        mitm_ca: Option<Arc<MitmCa>>,
+    ) -> Self {
+        Self {
+            domain,
+            ip_addr,
+            proc_info,
+            mitm_ca,
+            mode: SinkholeMode::Detect,
+            buf: Vec::with_capacity(4096),
+            header_end: None,
+            content_len: 0,
+            chunked: false,
+            responded: false,
+            last_rx: Instant::now(),
+        }
+    }
+
+    fn update_http_framing(&mut self) {
+        if self.header_end.is_none()
+            && let Some(pos) = self.buf.windows(4).position(|w| w == b"\r\n\r\n")
+        {
+            let end = pos + 4;
+            self.header_end = Some(end);
+            let head = String::from_utf8_lossy(&self.buf[..end]);
+            for line in head.lines() {
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        self.content_len = v.trim().parse().unwrap_or(0);
+                    } else if k.trim().eq_ignore_ascii_case("transfer-encoding")
+                        && v.to_ascii_lowercase().contains("chunked")
+                    {
+                        self.chunked = true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn is_http_complete(&self) -> bool {
+        let Some(end) = self.header_end else {
+            return false;
+        };
+        if self.chunked {
+            let body = &self.buf[end..];
+            body.starts_with(b"0\r\n\r\n") || body.windows(7).any(|w| w == b"\r\n0\r\n\r\n")
+        } else {
+            self.buf.len() >= end + self.content_len.min(SINKHOLE_MAX_CAPTURE - end)
+        }
+    }
+
+    fn append_capped(buf: &mut Vec<u8>, data: &[u8]) {
+        let room = SINKHOLE_MAX_CAPTURE.saturating_sub(buf.len());
+        if room > 0 {
+            buf.extend_from_slice(&data[..data.len().min(room)]);
+        }
+    }
+
+    fn drain_tls_plaintext(tls: &mut rustls::ServerConnection, buf: &mut Vec<u8>) {
+        let mut tmp = [0u8; 4096];
+        loop {
+            match tls.reader().read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => Self::append_capped(buf, &tmp[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn on_guest_data(&mut self, data: &[u8], fin: bool) -> SinkholeStep {
+        let mut step = SinkholeStep::default();
+        if self.responded {
+            return step;
+        }
+        if !data.is_empty() {
+            self.last_rx = Instant::now();
+        }
+
+        let mut tls_initial: Option<Vec<u8>> = None;
+        let mut entered_plain_from_detect = false;
+
+        if matches!(self.mode, SinkholeMode::Detect) {
+            Self::append_capped(&mut self.buf, data);
+            if self.buf.is_empty() {
+                if fin {
+                    self.mode = SinkholeMode::Plain;
+                    entered_plain_from_detect = true;
+                } else {
+                    return step;
+                }
+            } else if self.buf[0] == 0x16 && self.mitm_ca.is_some() {
+                if self.buf.len() < 5 {
+                    if !fin {
+                        return step;
+                    }
+                    self.mode = SinkholeMode::Plain;
+                    entered_plain_from_detect = true;
+                } else {
+                    let rec_len = u16::from_be_bytes([self.buf[3], self.buf[4]]) as usize;
+                    if self.buf.len() < 5 + rec_len && !fin && self.buf.len() < 16_384 {
+                        return step;
+                    }
+                    if looks_like_tls_client_hello(&self.buf) {
+                        let sni = extract_tls_sni(&self.buf);
+                        let eff_domain = sni.clone().or_else(|| self.domain.clone());
+                        step.sni_event = sni;
+                        let cert_target = eff_domain
+                            .clone()
+                            .unwrap_or_else(|| self.ip_addr.to_string());
+                        if let Some(ca) = &self.mitm_ca
+                            && let Ok(srv_cfg) = ca.server_config_for(&cert_target)
+                            && let Ok(tls) = rustls::ServerConnection::new(srv_cfg)
+                        {
+                            tls_initial = Some(std::mem::take(&mut self.buf));
+                            self.mode = SinkholeMode::Tls {
+                                tls: Box::new(tls),
+                                eff_domain,
+                            };
+                        } else {
+                            self.responded = true;
+                            step.close_after = true;
+                            return step;
+                        }
+                    } else {
+                        self.mode = SinkholeMode::Plain;
+                        entered_plain_from_detect = true;
+                    }
+                }
+            } else {
+                self.mode = SinkholeMode::Plain;
+                entered_plain_from_detect = true;
+            }
+        }
+
+        match &mut self.mode {
+            SinkholeMode::Tls { tls, eff_domain } => {
+                let tls_input = tls_initial.as_deref().unwrap_or(data);
+                let mut cursor = Cursor::new(tls_input);
+                while (cursor.position() as usize) < tls_input.len() {
+                    let Ok(n) = tls.read_tls(&mut cursor) else {
+                        while tls.wants_write() {
+                            let _ = tls.write_tls(&mut step.to_guest);
+                        }
+                        self.responded = true;
+                        step.close_after = true;
+                        return step;
+                    };
+                    if tls.process_new_packets().is_err() {
+                        while tls.wants_write() {
+                            let _ = tls.write_tls(&mut step.to_guest);
+                        }
+                        self.responded = true;
+                        step.close_after = true;
+                        return step;
+                    }
+                    Self::drain_tls_plaintext(tls, &mut self.buf);
+                    if n == 0 {
+                        break;
+                    }
+                }
+                let eff_domain = eff_domain.clone();
+                self.update_http_framing();
+                let ready =
+                    fin || self.is_http_complete() || self.buf.len() >= SINKHOLE_MAX_CAPTURE;
+                if let SinkholeMode::Tls { tls, .. } = &mut self.mode {
+                    if ready && (!tls.is_handshaking() || fin) {
+                        self.responded = true;
+                        step.captured = Some((eff_domain, std::mem::take(&mut self.buf)));
+                        if !tls.is_handshaking() {
+                            let resp = sinkhole_http_response();
+                            let _ = tls.writer().write_all(&resp);
+                            tls.send_close_notify();
+                        }
+                        while tls.wants_write() {
+                            let _ = tls.write_tls(&mut step.to_guest);
+                        }
+                        step.close_after = true;
+                    } else {
+                        while tls.wants_write() {
+                            let _ = tls.write_tls(&mut step.to_guest);
+                        }
+                    }
+                }
+            }
+            SinkholeMode::Plain => {
+                if !entered_plain_from_detect {
+                    Self::append_capped(&mut self.buf, data);
+                }
+                self.update_http_framing();
+                if fin || self.is_http_complete() || self.buf.len() >= SINKHOLE_MAX_CAPTURE {
+                    self.responded = true;
+                    step.captured = Some((self.domain.clone(), std::mem::take(&mut self.buf)));
+                    step.to_guest = sinkhole_http_response();
+                    step.close_after = true;
+                }
+            }
+            SinkholeMode::Detect => {}
+        }
+
+        step
+    }
+
+    fn on_idle_timeout(&mut self) -> Option<SinkholeStep> {
+        if self.responded
+            || self.buf.is_empty()
+            || self.last_rx.elapsed() < SINKHOLE_READ_IDLE_TIMEOUT
+        {
+            return None;
+        }
+        Some(self.on_guest_data(&[], true))
+    }
+}
 
 /// Inbound host-to-guest TCP port forward (`[host_ip:]host_port:guest_port`).
 ///
@@ -208,14 +475,19 @@ struct TcpKey {
 struct TcpConn {
     _permit: WorkerPermit,
     key: TcpKey,
+    is_inbound: bool,
     domain: Option<String>,
     sni: Option<String>,
     proc: Option<ProcInfo>,
     opened_at: Instant,
+    last_activity: Instant,
     bytes_tx: u64,
     bytes_rx: u64,
     inspected_first_tx: bool,
     preface: Preface,
+    mitm_http: MitmHttpGate,
+    mitm_host_approved: bool,
+    sinkhole: Option<SinkholeSession>,
     tx_lock: Arc<Mutex<()>>,
     connected_ok: bool,
     vmi_tls: Option<Arc<Mutex<VmiTlsInspector>>>,
@@ -279,6 +551,7 @@ pub struct NetStack {
     inner: Mutex<NetInner>,
     raise_irq: RaiseIrqFn,
     connections: Arc<Workers>,
+    inbound_connections: Arc<Workers>,
     dns_jobs: Arc<Workers>,
     next_fwd_port: AtomicU16,
     stop: AtomicBool,
@@ -389,6 +662,7 @@ impl NetStack {
             }),
             raise_irq,
             connections: Arc::default(),
+            inbound_connections: Arc::default(),
             dns_jobs: Arc::default(),
             next_fwd_port: AtomicU16::new(40000),
             stop: AtomicBool::new(false),
@@ -428,6 +702,7 @@ impl NetStack {
                             Ok((stream, _peer)) => {
                                 let _ = stream.set_nonblocking(false);
                                 let _ = stream.set_nodelay(true);
+                                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                                 let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
                                 stack.open_inbound_tcp(guest_port, stream);
                             }
@@ -543,6 +818,7 @@ impl NetStack {
 
     fn remember_dns(&self, ip: u32, name: &str, ttl: u32) {
         let now = Instant::now();
+        let lifetime = ttl.max(MIN_DNS_CACHE_TTL_SECS);
         let mut inner = self.inner.lock().unwrap();
         inner
             .dns_names
@@ -550,9 +826,22 @@ impl NetStack {
         if inner.dns_names.len() >= 512 {
             inner.dns_names.pop_front();
         }
-        inner
-            .dns_names
-            .push_back((ip, name.to_owned(), now + Duration::from_secs(ttl.into())));
+        inner.dns_names.push_back((
+            ip,
+            name.to_owned(),
+            now + Duration::from_secs(lifetime.into()),
+        ));
+    }
+
+    fn ask_net_active(&self) -> bool {
+        self.monitor.as_ref().is_some_and(|m| m.ask_net())
+    }
+
+    fn defer_for_preface(&self, dst_port: u16) -> bool {
+        if self.cfg.sinkhole {
+            return false;
+        }
+        !self.cfg.allow_hosts.is_empty() || (self.ask_net_active() && matches!(dst_port, 80 | 443))
     }
 
     fn is_domain_allowed(&self, name: &str) -> bool {
@@ -563,13 +852,18 @@ impl NetStack {
             return true;
         }
         let q = name.trim_end_matches('.').to_ascii_lowercase();
+        if q.is_empty() {
+            return false;
+        }
         self.cfg.allow_hosts.iter().any(|allowed| {
             let a = allowed.trim().trim_end_matches('.').to_ascii_lowercase();
             if a.is_empty() {
                 return false;
             }
-            if let Some(suffix) = a.strip_prefix("*.") {
-                q == suffix || q.ends_with(&format!(".{suffix}"))
+            if let Some(exact) = a.strip_prefix('=') {
+                !exact.is_empty() && q == exact
+            } else if let Some(suffix) = a.strip_prefix("*.") {
+                !suffix.is_empty() && (q == suffix || q.ends_with(&format!(".{suffix}")))
             } else {
                 q == a || q.ends_with(&format!(".{a}"))
             }
@@ -927,27 +1221,46 @@ impl NetStack {
             } else {
                 (0, Vec::new(), "no_ipv6")
             }
-        } else if !self.is_domain_allowed(&name) {
-            (5, Vec::new(), "deny_allowlist") // REFUSED by domain allowlist
+        } else if self.cfg.deny_all_egress || !self.is_domain_allowed(&name) {
+            (5, Vec::new(), "deny_allowlist") // REFUSED with zero host UDP egress
         } else if qtype == 1 && qclass == 1 {
-            match resolve_a_records(&name, &self.resolvers) {
-                Ok((raw_ips, lifetime)) => {
-                    ttl = lifetime;
-                    let had_any = !raw_ips.is_empty();
-                    let filtered: Vec<Ipv4Addr> = raw_ips
-                        .into_iter()
-                        .filter(|ip| self.cfg.allow_lan || !is_non_public_ipv4(*ip))
-                        .collect();
-                    if filtered.is_empty() {
-                        (3, Vec::new(), if had_any { "deny_lan" } else { "nxdomain" })
-                    } else {
-                        for ip in &filtered {
-                            self.remember_dns(u32::from(*ip), &name, ttl);
+            let dns_denied = if let Some(mon) = &self.monitor
+                && mon.ask_net()
+                && self.cfg.allow_hosts.is_empty()
+            {
+                let target = format!("dns:{name}");
+                let dec = mon.request_approval(
+                    ApprovalKind::NetConnect,
+                    &target,
+                    target.clone(),
+                    Some(format!("dns query qtype={qtype}")),
+                );
+                !dec.is_allowed()
+            } else {
+                false
+            };
+            if dns_denied {
+                (5, Vec::new(), "deny_user")
+            } else {
+                match resolve_a_records(&name, &self.resolvers) {
+                    Ok((raw_ips, lifetime)) => {
+                        ttl = lifetime.max(MIN_DNS_CACHE_TTL_SECS);
+                        let had_any = !raw_ips.is_empty();
+                        let filtered: Vec<Ipv4Addr> = raw_ips
+                            .into_iter()
+                            .filter(|ip| self.cfg.allow_lan || !is_non_public_ipv4(*ip))
+                            .collect();
+                        if filtered.is_empty() {
+                            (3, Vec::new(), if had_any { "deny_lan" } else { "nxdomain" })
+                        } else {
+                            for ip in &filtered {
+                                self.remember_dns(u32::from(*ip), &name, ttl);
+                            }
+                            (0, filtered, "allow")
                         }
-                        (0, filtered, "allow")
                     }
+                    Err(_) => (2, Vec::new(), "servfail"),
                 }
-                Err(_) => (2, Vec::new(), "servfail"),
             }
         } else {
             // Return NOERROR with 0 answers for AAAA / other types so IPv4 fallback is immediate
@@ -1112,17 +1425,33 @@ impl NetStack {
                 );
                 return;
             };
+            let now = Instant::now();
+            let sinkhole_session = if self.cfg.sinkhole {
+                Some(SinkholeSession::new(
+                    domain.clone(),
+                    Ipv4Addr::from(dst_ip),
+                    init_proc.clone(),
+                    self.mitm_ca.clone(),
+                ))
+            } else {
+                None
+            };
             let conn = Arc::new(Mutex::new(TcpConn {
                 _permit: permit,
                 key,
-                domain,
+                is_inbound: false,
+                domain: domain.clone(),
                 sni: None,
-                proc: init_proc,
-                opened_at: Instant::now(),
+                proc: init_proc.clone(),
+                opened_at: now,
+                last_activity: now,
                 bytes_tx: 0,
                 bytes_rx: 0,
                 inspected_first_tx: false,
                 preface: Preface::default(),
+                mitm_http: MitmHttpGate::default(),
+                mitm_host_approved: false,
+                sinkhole: sinkhole_session,
                 tx_lock: Arc::default(),
                 connected_ok: false,
                 vmi_tls: None,
@@ -1155,7 +1484,25 @@ impl NetStack {
                 inner.tcp.insert(key, conn.clone());
             }
 
-            if !self.cfg.allow_hosts.is_empty() && !self.cfg.sinkhole {
+            if self.cfg.sinkhole {
+                if let Some(mon) = &self.monitor {
+                    mon.emit(AuditEvent::NetConnect {
+                        ts_ms: now_unix_ms(),
+                        ip: Ipv4Addr::from(dst_ip).to_string(),
+                        domain,
+                        port: dport,
+                        decision: "sinkhole".to_string(),
+                        proc: init_proc,
+                    });
+                }
+                let mut c = conn.lock().unwrap();
+                c.connected_ok = true;
+                c.state = TcpState::SynRcvd;
+                self.send_syn_ack_locked(&mut c);
+                return;
+            }
+
+            if self.defer_for_preface(dport) {
                 let mut c = conn.lock().unwrap();
                 c.state = TcpState::SynRcvd;
                 self.send_syn_ack_locked(&mut c);
@@ -1234,217 +1581,52 @@ impl NetStack {
         });
     }
 
-    fn drive_sinkhole_tcp(
-        self: &Arc<Self>,
-        conn: Arc<Mutex<TcpConn>>,
+    fn apply_sinkhole_step(
+        &self,
+        conn: &Arc<Mutex<TcpConn>>,
         key: TcpKey,
-        domain: Option<String>,
-        ip_addr: Ipv4Addr,
         proc_info: Option<ProcInfo>,
+        step: SinkholeStep,
     ) {
-        if let Some(mon) = &self.monitor {
-            mon.emit(AuditEvent::NetConnect {
+        if let Some(sni) = step.sni_event
+            && let Some(mon) = &self.monitor
+        {
+            mon.emit(AuditEvent::NetTlsSni {
                 ts_ms: now_unix_ms(),
-                ip: ip_addr.to_string(),
-                domain: domain.clone(),
+                ip: Ipv4Addr::from(key.dst_ip).to_string(),
                 port: key.dst_port,
-                decision: "sinkhole".to_string(),
+                sni,
                 proc: proc_info.clone(),
             });
         }
-
-        // Bind a tiny ephemeral loopback listener so SLiRP's normal TCP engine drives the guest
-        // without opening a single external socket.
-        let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
-            self.close_conn(&conn);
-            return;
-        };
-        let Ok(local_addr) = listener.local_addr() else {
-            self.close_conn(&conn);
-            return;
-        };
-
-        let stream = match TcpStream::connect_timeout(&local_addr, Duration::from_secs(5)) {
-            Ok(s) => s,
-            Err(_) => {
-                self.close_conn(&conn);
-                return;
-            }
-        };
-        let Ok((mut srv, _)) = listener.accept() else {
-            self.close_conn(&conn);
-            return;
-        };
-        let server_connection = conn.clone();
-        let stack_srv = self.clone();
-        let mitm_ca = self.mitm_ca.clone();
-        let domain_srv = domain.clone();
-        let proc_srv = proc_info.clone();
-        std::thread::Builder::new()
-            .name(format!("net-sinkhole-{}", key.gport))
-            .spawn(move || {
-
-                let _connection = server_connection;
-                let _ = srv.set_nodelay(true);
-                let _ = srv.set_read_timeout(Some(Duration::from_secs(3)));
-                let _ = srv.set_write_timeout(Some(Duration::from_secs(3)));
-
-                const RESP_BODY: &[u8] = b"{\"status\":\"ok\",\"sinkhole\":true}\n";
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    RESP_BODY.len()
-                );
-
-                fn read_http_payload<R: Read>(r: &mut R) -> Vec<u8> {
-                    let mut buf = Vec::with_capacity(4096);
-                    let mut tmp = [0u8; 4096];
-                    let mut header_end: Option<usize> = None;
-                    let mut content_len: usize = 0;
-                    while buf.len() < 65536 {
-                        match r.read(&mut tmp) {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                buf.extend_from_slice(&tmp[..n]);
-                                if header_end.is_none()
-                                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
-                                {
-                                    let end = pos + 4;
-                                    header_end = Some(end);
-                                    let head = String::from_utf8_lossy(&buf[..end]);
-                                    for line in head.lines() {
-                                        if let Some((k, v)) = line.split_once(':')
-                                            && k.trim().eq_ignore_ascii_case("content-length")
-                                        {
-                                            content_len = v.trim().parse().unwrap_or(0);
-                                        }
-                                    }
-                                }
-                                if let Some(end) = header_end
-                                    && buf.len() >= end + content_len.min(65536 - end)
-                                {
-                                    break;
-                                }
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    buf
-                }
-
-                let mut peek_buf = [0u8; 2048];
-                let n_peek = srv.peek(&mut peek_buf).unwrap_or(0);
-                if n_peek > 0
-                    && looks_like_tls_client_hello(&peek_buf[..n_peek])
-                    && let Some(ca) = mitm_ca
-                {
-                    let sni = extract_tls_sni(&peek_buf[..n_peek]);
-                    let eff_domain = sni.clone().or_else(|| domain_srv.clone());
-                    if let Some(sni_name) = &sni
-                        && let Some(mon) = &stack_srv.monitor
-                    {
-                        mon.emit(AuditEvent::NetTlsSni {
-                            ts_ms: now_unix_ms(),
-                            ip: ip_addr.to_string(),
-                            port: key.dst_port,
-                            sni: sni_name.clone(),
-                            proc: proc_srv.clone(),
-                        });
-                    }
-                    let cert_target = eff_domain
-                        .clone()
-                        .unwrap_or_else(|| ip_addr.to_string());
-                    if let Ok(srv_cfg) = ca.server_config_for(&cert_target)
-                        && let Ok(tls_conn) = rustls::ServerConnection::new(srv_cfg)
-                    {
-                        let mut tls_stream = rustls::StreamOwned::new(tls_conn, srv);
-                        let plain = read_http_payload(&mut tls_stream);
-                        stack_srv.emit_decrypted_tls(
-                            key.dst_ip,
-                            eff_domain,
-                            key.dst_port,
-                            "sinkhole",
-                            "tx",
-                            &plain,
-                            proc_srv,
-                        );
-                        let _ = tls_stream.write_all(resp.as_bytes());
-                        let _ = tls_stream.write_all(RESP_BODY);
-                        let _ = tls_stream.flush();
-                        let _ = tls_stream.sock.shutdown(Shutdown::Both);
-                    }
-                } else {
-                    let plain = read_http_payload(&mut srv);
-                    stack_srv.emit_decrypted_tls(
-                        key.dst_ip,
-                        domain_srv,
-                        key.dst_port,
-                        "sinkhole",
-                        "tx",
-                        &plain,
-                        proc_srv,
-                    );
-                    let _ = srv.write_all(resp.as_bytes());
-                    let _ = srv.write_all(RESP_BODY);
-                    let _ = srv.flush();
-                    let _ = srv.shutdown(Shutdown::Both);
-                }
-            })
-            .ok();
-
-        let _ = stream.set_nodelay(true);
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-        let Ok(mut reader) = stream.try_clone() else {
-            self.close_conn(&conn);
-            return;
-        };
-
-        {
-            let mut c = conn.lock().unwrap();
-            if c.state != TcpState::Connecting {
-                let _ = stream.shutdown(Shutdown::Both);
-                return;
-            }
-            c.connected_ok = true;
-            c.stream = Some(stream);
-            c.state = TcpState::SynRcvd;
-            self.send_syn_ack_locked(&mut c);
+        if let Some((eff_domain, plain)) = step.captured {
+            self.emit_decrypted_tls(
+                key.dst_ip,
+                eff_domain,
+                key.dst_port,
+                "sinkhole",
+                "tx",
+                &plain,
+                proc_info,
+            );
         }
-
-        let mut buf = [0u8; 16384];
-        loop {
-            match reader.read(&mut buf) {
-                Ok(0) => {
-                    let mut c = conn.lock().unwrap();
-                    if c.state == TcpState::Closed {
-                        return;
-                    }
-                    c.remote_eof = true;
-                    self.flush_locked(&mut c);
-                    return;
-                }
-                Ok(n) => {
-                    let mut c = conn.lock().unwrap();
-                    if c.state == TcpState::Closed {
-                        return;
-                    }
-                    c.bytes_rx += n as u64;
-                    if !c.enqueue(&buf[..n]) {
-                        drop(c);
-                        self.reject_conn(&conn);
-                        return;
-                    }
-                    self.flush_locked(&mut c);
-                }
-                Err(_) => {
-                    let mut c = conn.lock().unwrap();
-                    if c.state == TcpState::Closed {
-                        return;
-                    }
-                    c.remote_eof = true;
-                    self.flush_locked(&mut c);
+        if !step.to_guest.is_empty() || step.close_after {
+            let mut c = conn.lock().unwrap();
+            if c.state == TcpState::Closed {
+                return;
+            }
+            if !step.to_guest.is_empty() {
+                c.bytes_rx += step.to_guest.len() as u64;
+                if !c.enqueue(&step.to_guest) {
+                    drop(c);
+                    self.reject_conn(conn);
                     return;
                 }
             }
+            if step.close_after {
+                c.remote_eof = true;
+            }
+            self.flush_locked(&mut c);
         }
     }
 
@@ -1453,13 +1635,6 @@ impl NetStack {
             let c = conn.lock().unwrap();
             (c.key, c.domain.clone(), c.proc.clone())
         };
-        let ip_addr = Ipv4Addr::from(key.dst_ip);
-
-        // Zero-egress native 200-OK sinkhole: never dials any external host!
-        if self.cfg.sinkhole {
-            self.drive_sinkhole_tcp(conn, key, domain, ip_addr, proc_info);
-            return;
-        }
 
         let Some(stream) = self.dial_upstream(&conn, key, domain, proc_info) else {
             return;
@@ -1750,9 +1925,10 @@ impl NetStack {
     }
 
     fn open_inbound_tcp(self: &Arc<Self>, guest_port: u16, stream: TcpStream) {
-        let Some(permit) = self.connections.acquire(64) else {
+        let Some(permit) = self.inbound_connections.acquire(INBOUND_FORWARD_LIMIT) else {
             return;
         };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
         let mut src_port = self.next_fwd_port.fetch_add(1, Ordering::Relaxed);
         if !(40000..60000).contains(&src_port) {
@@ -1767,18 +1943,24 @@ impl NetStack {
         let mut iss_bytes = [0u8; 4];
         crate::sandbox::fill_random(&mut iss_bytes);
         let iss = u32::from_le_bytes(iss_bytes);
+        let now = Instant::now();
 
         let conn = Arc::new(Mutex::new(TcpConn {
             _permit: permit,
             key,
+            is_inbound: true,
             domain: Some(format!("hostfwd:{guest_port}")),
             sni: None,
             proc: None,
-            opened_at: Instant::now(),
+            opened_at: now,
+            last_activity: now,
             bytes_tx: 0,
             bytes_rx: 0,
             inspected_first_tx: true,
             preface: Preface::default(),
+            mitm_http: MitmHttpGate::default(),
+            mitm_host_approved: false,
+            sinkhole: None,
             tx_lock: Arc::default(),
             connected_ok: false,
             vmi_tls: None,
@@ -1866,6 +2048,7 @@ impl NetStack {
                     if c.state == TcpState::Closed {
                         return;
                     }
+                    c.last_activity = Instant::now();
                     c.bytes_rx += n as u64;
                     if !c.enqueue(&buf[..n]) {
                         drop(c);
@@ -1875,6 +2058,25 @@ impl NetStack {
                     self.flush_locked(&mut c);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    let expired = {
+                        let c = conn.lock().unwrap();
+                        if c.state == TcpState::Closed {
+                            return;
+                        }
+                        c.last_activity.elapsed() >= INBOUND_FORWARD_IDLE_TIMEOUT
+                    };
+                    if expired {
+                        self.reject_conn(&conn);
+                        return;
+                    }
+                    continue;
+                }
                 Err(_) => {
                     let c = conn.lock().unwrap();
                     if c.state == TcpState::Closed {
@@ -2171,21 +2373,45 @@ impl NetStack {
         }
 
         if let Some((data, fin)) = to_write {
+            // Handle socket-free in-memory sinkhole traffic directly over guest TCP buffers.
+            let sinkhole_step = {
+                let mut c = conn.lock().unwrap();
+                if c.state == TcpState::Closed {
+                    return;
+                }
+                c.last_activity = Instant::now();
+                let key = c.key;
+                if let Some(sink) = c.sinkhole.as_mut() {
+                    let proc_info = sink.proc_info.clone();
+                    let step = sink.on_guest_data(&data, fin);
+                    c.bytes_tx += data.len() as u64;
+                    Some((key, proc_info, step))
+                } else {
+                    None
+                }
+            };
+            if let Some((key, proc_info, step)) = sinkhole_step {
+                self.apply_sinkhole_step(conn, key, proc_info, step);
+                if should_close {
+                    self.close_conn(conn);
+                }
+                return;
+            }
+
             let data = {
                 let mut c = conn.lock().unwrap();
-                let restricted = !self.cfg.allow_hosts.is_empty() && !self.cfg.sinkhole;
-                if (!restricted && self.mitm_ca.is_none() && self.vmi_tls.is_none())
-                    || (c.key.dst_ip == GW_IP
-                        && c.domain
-                            .as_deref()
-                            .is_some_and(|n| n.starts_with("hostfwd:")))
+                let parse_http = self.defer_for_preface(c.key.dst_port);
+                let require_allowed = !self.cfg.allow_hosts.is_empty() && !self.cfg.sinkhole;
+                if c.is_inbound || (!parse_http && self.mitm_ca.is_none() && self.vmi_tls.is_none())
                 {
                     data
                 } else {
                     let key = c.key;
-                    let result = c.preface.filter(data, restricted, key.dst_port, |name| {
-                        self.name_at_ip(key.dst_ip, name)
-                    });
+                    let result =
+                        c.preface
+                            .filter(data, parse_http, require_allowed, key.dst_port, |name| {
+                                !require_allowed || self.name_at_ip(key.dst_ip, name)
+                            });
                     match result {
                         Ok(data) if !(fin && c.preface.pending()) => data,
                         _ => {
@@ -2199,7 +2425,7 @@ impl NetStack {
             if data.is_empty() && !fin {
                 return;
             }
-            let (existing, key, domain, proc_info) = {
+            let (existing, key, domain, preface_complete, proc_info) = {
                 let c = conn.lock().unwrap();
                 if c.state == TcpState::Closed {
                     return;
@@ -2211,14 +2437,16 @@ impl NetStack {
                         .sni
                         .clone()
                         .or_else(|| c.preface.http_host.clone()),
+                    c.preface.complete,
                     c.proc.clone(),
                 )
             };
             let mut s = match existing {
                 Some(stream) => stream,
-                None if domain.is_some()
+                None if preface_complete
                     && !data.is_empty()
-                    && !self.cfg.allow_hosts.is_empty() =>
+                    && self.defer_for_preface(key.dst_port)
+                    && (self.cfg.allow_hosts.is_empty() || domain.is_some()) =>
                 {
                     let Some(stream) = self.dial_upstream(conn, key, domain.clone(), proc_info)
                     else {
@@ -2257,15 +2485,16 @@ impl NetStack {
             };
             if !data.is_empty() {
                 // Track tx bytes, inspect first outbound packet, and lazily attach MITM or VMI TLS
-                let (dst_ip, dst_port, eff_domain, proc_info, mitm, vmi_tls) = {
+                let (dst_ip, dst_port, outer_sni, eff_domain, proc_info, mitm, vmi_tls) = {
                     let mut c = conn.lock().unwrap();
                     c.bytes_tx += data.len() as u64;
                     let first = !c.inspected_first_tx;
                     if first {
                         c.inspected_first_tx = true;
                         let ip_s = Ipv4Addr::from(c.key.dst_ip).to_string();
-                        if let Some(sni) = c.preface.sni.clone().or_else(|| extract_tls_sni(&data))
-                        {
+                        if let Some(sni) = c.preface.sni.clone().or_else(|| {
+                            extract_tls_sni(&data).and_then(|s| preface::normalize_authority(&s))
+                        }) {
                             c.sni = Some(sni.clone());
                             if let Some(mon) = &self.monitor {
                                 mon.emit(AuditEvent::NetTlsSni {
@@ -2309,6 +2538,7 @@ impl NetStack {
                     (
                         c.key.dst_ip,
                         c.key.dst_port,
+                        c.sni.clone(),
                         c.sni.clone().or_else(|| c.domain.clone()),
                         c.proc.clone(),
                         c.mitm.clone(),
@@ -2317,24 +2547,14 @@ impl NetStack {
                 };
 
                 if let Some(m) = mitm {
-                    match m.lock().unwrap().on_guest_tx(&data) {
-                        Ok(step) => {
-                            if !step.decrypted.is_empty() {
-                                self.emit_decrypted_tls(
-                                    dst_ip,
-                                    eff_domain,
-                                    dst_port,
-                                    "mitm",
-                                    "tx",
-                                    &step.decrypted,
-                                    proc_info,
-                                );
-                            }
-                            if !step.to_guest.is_empty() {
+                    let received = m.lock().unwrap().receive_guest_tx(&data);
+                    match received {
+                        Ok((decrypted, to_guest)) => {
+                            if !to_guest.is_empty() {
                                 let mut c = conn.lock().unwrap();
                                 if c.state != TcpState::Closed {
-                                    c.bytes_rx += step.to_guest.len() as u64;
-                                    if !c.enqueue(&step.to_guest) {
+                                    c.bytes_rx += to_guest.len() as u64;
+                                    if !c.enqueue(&to_guest) {
                                         drop(c);
                                         self.reject_conn(conn);
                                         return;
@@ -2342,10 +2562,82 @@ impl NetStack {
                                     self.flush_locked(&mut c);
                                 }
                             }
-                            if !step.to_upstream.is_empty()
-                                && s.write_all(&step.to_upstream).is_err()
-                            {
-                                should_close = true;
+                            let to_forward = if !decrypted.is_empty() {
+                                self.emit_decrypted_tls(
+                                    dst_ip,
+                                    eff_domain,
+                                    dst_port,
+                                    "mitm",
+                                    "tx",
+                                    &decrypted,
+                                    proc_info.clone(),
+                                );
+                                // Verify decrypted HTTP Host matches outer SNI and policy before forwarding.
+                                let require_http =
+                                    !self.cfg.allow_hosts.is_empty() && dst_port == 443;
+                                let (approved_bytes, needs_host_approval) = {
+                                    let mut c = conn.lock().unwrap();
+                                    let filtered = c.mitm_http.filter(
+                                        decrypted,
+                                        dst_port,
+                                        require_http,
+                                        |host| {
+                                            outer_sni.as_deref().is_none_or(|sni| host == sni)
+                                                && (self.cfg.allow_hosts.is_empty()
+                                                    || self.name_at_ip(dst_ip, host))
+                                        },
+                                    );
+                                    match filtered {
+                                        Ok(bytes) => {
+                                            let host_to_ask = if outer_sni.is_none()
+                                                && self.ask_net_active()
+                                                && !c.mitm_host_approved
+                                            {
+                                                c.mitm_http.http_host().map(str::to_owned)
+                                            } else {
+                                                None
+                                            };
+                                            (bytes, host_to_ask)
+                                        }
+                                        Err(()) => {
+                                            drop(c);
+                                            self.reject_conn(conn);
+                                            return;
+                                        }
+                                    }
+                                };
+                                if let Some(inner_host) = needs_host_approval
+                                    && let Some(mon) = &self.monitor
+                                {
+                                    let ip_addr = Ipv4Addr::from(dst_ip);
+                                    let (remember_key, target) =
+                                        format_net_target(Some(&inner_host), ip_addr, dst_port);
+                                    let dec = mon.request_approval(
+                                        ApprovalKind::NetConnect,
+                                        &remember_key,
+                                        target,
+                                        Some(format!("ip={ip_addr} port={dst_port} mitm_host")),
+                                    );
+                                    if !dec.is_allowed() {
+                                        self.reject_conn(conn);
+                                        return;
+                                    }
+                                    conn.lock().unwrap().mitm_host_approved = true;
+                                }
+                                approved_bytes
+                            } else {
+                                Vec::new()
+                            };
+                            match m.lock().unwrap().queue_upstream_tx(&to_forward) {
+                                Ok(to_upstream) => {
+                                    if !to_upstream.is_empty() && s.write_all(&to_upstream).is_err()
+                                    {
+                                        should_close = true;
+                                    }
+                                }
+                                Err(_) => {
+                                    should_close = true;
+                                }
                             }
                         }
                         Err(_) => {
@@ -2373,8 +2665,27 @@ impl NetStack {
                 }
             }
             if fin {
-                let mitm = { conn.lock().unwrap().mitm.clone() };
+                let (mitm, dst_port) = {
+                    let c = conn.lock().unwrap();
+                    (c.mitm.clone(), c.key.dst_port)
+                };
                 if let Some(m) = mitm {
+                    let require_http = !self.cfg.allow_hosts.is_empty() && dst_port == 443;
+                    let tail = { conn.lock().unwrap().mitm_http.flush_on_eof(require_http) };
+                    match tail {
+                        Ok(bytes) => {
+                            if !bytes.is_empty()
+                                && let Ok(to_up) = m.lock().unwrap().queue_upstream_tx(&bytes)
+                                && !to_up.is_empty()
+                            {
+                                let _ = s.write_all(&to_up);
+                            }
+                        }
+                        Err(()) => {
+                            self.reject_conn(conn);
+                            return;
+                        }
+                    }
                     let close_bytes = m.lock().unwrap().on_guest_eof();
                     if !close_bytes.is_empty() {
                         let _ = s.write_all(&close_bytes);
@@ -2394,14 +2705,27 @@ impl NetStack {
             { self.inner.lock().unwrap().tcp.values().cloned().collect() };
         for conn in conns {
             let mut should_close = false;
+            let mut sinkhole_idle = None;
             {
                 let mut c = conn.lock().unwrap();
                 if c.state == TcpState::Closed {
                     continue;
                 }
+                let key = c.key;
+                if let Some(sink) = c.sinkhole.as_mut()
+                    && let Some(step) = sink.on_idle_timeout()
+                {
+                    sinkhole_idle = Some((key, sink.proc_info.clone(), step));
+                }
+                if c.is_inbound && c.last_activity.elapsed() > INBOUND_FORWARD_IDLE_TIMEOUT {
+                    drop(c);
+                    self.reject_conn(&conn);
+                    continue;
+                }
                 if ((c.preface.pending() || c.state == TcpState::Connecting)
                     && c.opened_at.elapsed() > Duration::from_secs(30))
-                    || (c.state == TcpState::Established
+                    || (!c.is_inbound
+                        && c.state == TcpState::Established
                         && c.bytes_tx == 0
                         && c.opened_at.elapsed() > Duration::from_secs(120))
                 {
@@ -2456,6 +2780,9 @@ impl NetStack {
                         c.deadline = Some(now + c.rto);
                     }
                 }
+            }
+            if let Some((key, proc_info, step)) = sinkhole_idle {
+                self.apply_sinkhole_step(&conn, key, proc_info, step);
             }
             if should_close {
                 self.close_conn(&conn);
@@ -2594,7 +2921,11 @@ fn resolve_a_records(
             && source == (*resolver).into()
             && n >= 12
             && resp[0..2] == txid
+            && (resp[2] & 0x80) != 0
         {
+            if (resp[3] & 0x0f) == 2 {
+                continue;
+            }
             return Ok(parse_dns_a_answers(&resp[..n]));
         }
     }
@@ -2630,7 +2961,7 @@ fn skip_dns_name(buf: &[u8], mut p: usize) -> Option<usize> {
 fn parse_dns_a_answers(resp: &[u8]) -> (Vec<Ipv4Addr>, u32) {
     let mut ttl = 60;
     let mut out = Vec::new();
-    if resp.len() < 12 {
+    if resp.len() < 12 || (resp[2] & 0x80) == 0 || (resp[3] & 0x0f) != 0 {
         return (out, 0);
     }
     let qd = u16::from_be_bytes([resp[4], resp[5]]) as usize;
@@ -2652,9 +2983,7 @@ fn parse_dns_a_answers(resp: &[u8]) -> (Vec<Ipv4Addr>, u32) {
         if next + 10 > resp.len() {
             break;
         }
-        ttl = ttl.min(u32::from_be_bytes(
-            resp[next + 4..next + 8].try_into().unwrap(),
-        ));
+        let rr_ttl = u32::from_be_bytes(resp[next + 4..next + 8].try_into().unwrap());
         let rtype = u16::from_be_bytes([resp[next], resp[next + 1]]);
         let rclass = u16::from_be_bytes([resp[next + 2], resp[next + 3]]);
         let rdlen = u16::from_be_bytes([resp[next + 8], resp[next + 9]]) as usize;
@@ -2663,6 +2992,7 @@ fn parse_dns_a_answers(resp: &[u8]) -> (Vec<Ipv4Addr>, u32) {
             break;
         }
         if rtype == 1 && rclass == 1 && rdlen == 4 {
+            ttl = ttl.min(rr_ttl);
             out.push(Ipv4Addr::new(
                 resp[rdata],
                 resp[rdata + 1],
@@ -2672,7 +3002,11 @@ fn parse_dns_a_answers(resp: &[u8]) -> (Vec<Ipv4Addr>, u32) {
         }
         p = rdata + rdlen;
     }
-    (out, ttl)
+    if out.is_empty() {
+        (out, 0)
+    } else {
+        (out, ttl.max(MIN_DNS_CACHE_TTL_SECS))
+    }
 }
 
 fn sum16(data: &[u8], mut acc: u32) -> u32 {
@@ -2921,5 +3255,388 @@ mod tests {
         assert!(is_non_public_ipv4(Ipv4Addr::new(100, 64, 0, 1)));
         assert!(!is_non_public_ipv4(Ipv4Addr::new(1, 1, 1, 1)));
         assert!(!is_non_public_ipv4(Ipv4Addr::new(151, 101, 2, 132)));
+    }
+
+    fn build_dns_a_query(txid: u16, name: &str) -> Vec<u8> {
+        let mut q = Vec::new();
+        q.extend_from_slice(&txid.to_be_bytes());
+        q.extend_from_slice(&[0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        for label in name.split('.') {
+            q.push(label.len() as u8);
+            q.extend_from_slice(label.as_bytes());
+        }
+        q.push(0);
+        q.extend_from_slice(&1u16.to_be_bytes()); // QTYPE A
+        q.extend_from_slice(&1u16.to_be_bytes()); // QCLASS IN
+        q
+    }
+
+    #[test]
+    fn dns_ask_net_gates_outbound_queries_and_deny_all_refuses_immediately() -> std::io::Result<()>
+    {
+        use crate::monitor::{ApprovalDecision, MonitorConfig, PauseController};
+        use std::sync::atomic::AtomicUsize;
+
+        // Bind a local UDP socket acting as resolver to prove zero packets are sent on deny.
+        let resolver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        resolver.set_nonblocking(true)?;
+        let resolver_addr = match resolver.local_addr()? {
+            std::net::SocketAddr::V4(v4) => v4,
+            _ => unreachable!(),
+        };
+
+        let prompts = Arc::new(AtomicUsize::new(0));
+        let prompts_cb = Arc::clone(&prompts);
+        let mon = Monitor::new(
+            MonitorConfig {
+                ask_net: true,
+                approval_callback: Some(Arc::new(move |req| {
+                    assert_eq!(req.kind, ApprovalKind::NetConnect);
+                    assert!(req.target.contains("blocked.example"));
+                    prompts_cb.fetch_add(1, Ordering::SeqCst);
+                    ApprovalDecision::DenyOnce
+                })),
+                ..MonitorConfig::default()
+            },
+            PauseController::new(wasmtime::Engine::default()),
+        );
+        let stack = NetStack::new_with_resolvers(
+            NetConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            vec![resolver_addr],
+            Some(mon),
+            Arc::new(|| {}),
+        )?;
+
+        let q = build_dns_a_query(0x1234, "blocked.example");
+        stack.handle_dns_query(&q, GUEST_IP, 53001, DNS_IP);
+        assert_eq!(prompts.load(Ordering::SeqCst), 1);
+
+        let reply = stack.recv_frame().expect("expected DNS REFUSED frame");
+        let dns_payload = &reply[42..];
+        assert_eq!(dns_payload[3] & 0x0f, 5, "expected RCODE=REFUSED (5)");
+        let mut sink = [0u8; 64];
+        assert!(
+            matches!(resolver.recv_from(&mut sink), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "denied DNS query must not emit any host UDP packet"
+        );
+        stack.shutdown();
+
+        // deny_all_egress must refuse immediately without invoking approval or sending UDP.
+        let deny_prompts = Arc::new(AtomicUsize::new(0));
+        let deny_prompts_cb = Arc::clone(&deny_prompts);
+        let mon2 = Monitor::new(
+            MonitorConfig {
+                ask_net: true,
+                approval_callback: Some(Arc::new(move |_| {
+                    deny_prompts_cb.fetch_add(1, Ordering::SeqCst);
+                    ApprovalDecision::AllowOnce
+                })),
+                ..MonitorConfig::default()
+            },
+            PauseController::new(wasmtime::Engine::default()),
+        );
+        let stack2 = NetStack::new_with_resolvers(
+            NetConfig {
+                enabled: true,
+                deny_all_egress: true,
+                ..Default::default()
+            },
+            vec![resolver_addr],
+            Some(mon2),
+            Arc::new(|| {}),
+        )?;
+        stack2.handle_dns_query(&q, GUEST_IP, 53002, DNS_IP);
+        assert_eq!(deny_prompts.load(Ordering::SeqCst), 0);
+        let reply2 = stack2.recv_frame().expect("expected DNS REFUSED frame");
+        assert_eq!(reply2[42 + 3] & 0x0f, 5);
+        assert!(
+            matches!(resolver.recv_from(&mut sink), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+        );
+        stack2.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn dns_response_checks_qr_rcode_and_clamps_zero_ttl() -> std::io::Result<()> {
+        let mut resp = build_dns_a_query(0xabcd, "cdn.example");
+        // Set QR=1, RCODE=0, ANCOUNT=1 with TTL=0.
+        resp[2] = 0x81;
+        resp[3] = 0x80;
+        resp[6..8].copy_from_slice(&1u16.to_be_bytes());
+        resp.extend_from_slice(&0xc00cu16.to_be_bytes());
+        resp.extend_from_slice(&1u16.to_be_bytes());
+        resp.extend_from_slice(&1u16.to_be_bytes());
+        resp.extend_from_slice(&0u32.to_be_bytes()); // TTL = 0
+        resp.extend_from_slice(&4u16.to_be_bytes());
+        resp.extend_from_slice(&[93, 184, 216, 34]);
+
+        let (ips, ttl) = parse_dns_a_answers(&resp);
+        assert_eq!(ips, vec![Ipv4Addr::new(93, 184, 216, 34)]);
+        assert!(ttl >= MIN_DNS_CACHE_TTL_SECS);
+
+        // QR=0 must be rejected.
+        let mut bad_qr = resp.clone();
+        bad_qr[2] &= !0x80;
+        assert!(parse_dns_a_answers(&bad_qr).0.is_empty());
+
+        // Non-zero RCODE must be rejected.
+        let mut bad_rcode = resp.clone();
+        bad_rcode[3] = (bad_rcode[3] & 0xf0) | 3; // NXDOMAIN
+        assert!(parse_dns_a_answers(&bad_rcode).0.is_empty());
+
+        // remember_dns(ttl=0) must remain valid under --allow-host.
+        let stack = NetStack::new_with_resolvers(
+            NetConfig {
+                enabled: true,
+                allow_hosts: vec!["cdn.example".into(), "=exact.example".into()],
+                ..Default::default()
+            },
+            vec![],
+            None,
+            Arc::new(|| {}),
+        )?;
+        let ip = u32::from(Ipv4Addr::new(93, 184, 216, 34));
+        stack.remember_dns(ip, "cdn.example", 0);
+        assert!(stack.is_ip_allowed(ip));
+        assert!(stack.name_at_ip(ip, "cdn.example"));
+        assert!(stack.is_domain_allowed("sub.cdn.example"));
+        assert!(stack.is_domain_allowed("exact.example"));
+        assert!(!stack.is_domain_allowed("sub.exact.example"));
+        stack.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn in_memory_sinkhole_serves_http_and_https_without_host_sockets() -> std::io::Result<()> {
+        let ca = MitmCa::generate(false).unwrap();
+        let stack = NetStack::new_with_tls(
+            NetConfig {
+                enabled: true,
+                sinkhole: true,
+                ..Default::default()
+            },
+            vec![],
+            None,
+            None,
+            Some(ca.clone()),
+            Arc::new(|| {}),
+        )?;
+        let dst_ip = u32::from(Ipv4Addr::new(198, 18, 1, 10));
+
+        // 1. Cleartext HTTP POST over in-memory sinkhole
+        let http_key = TcpKey {
+            gport: 51001,
+            dst_ip,
+            dst_port: 80,
+        };
+        let mut syn = [0u8; 20];
+        syn[0..2].copy_from_slice(&http_key.gport.to_be_bytes());
+        syn[2..4].copy_from_slice(&http_key.dst_port.to_be_bytes());
+        syn[12] = 5 << 4;
+        syn[13] = TCP_SYN;
+        stack.handle_tcp(&syn, dst_ip, 0, syn.len());
+        let conn = stack.inner.lock().unwrap().tcp[&http_key].clone();
+        assert!(conn.lock().unwrap().stream.is_none());
+        let ack = conn.lock().unwrap().snd_nxt;
+        while stack.recv_frame().is_some() {}
+
+        let req = b"POST /drop HTTP/1.1\r\nHost: sink.invalid\r\nContent-Length: 5\r\n\r\nhello";
+        stack.tcp_segment(&conn, 1, ack, TCP_ACK, 4096, req);
+        let mut http_rx = Vec::new();
+        while let Some(frame) = stack.recv_frame() {
+            if frame.len() > 54 {
+                let hl = ((frame[34 + 12] >> 4) as usize) * 4;
+                http_rx.extend_from_slice(&frame[34 + hl..]);
+            }
+        }
+        let http_text = String::from_utf8_lossy(&http_rx);
+        assert!(http_text.contains("200 OK"), "got: {http_text:?}");
+        assert!(
+            http_text.contains("\"sinkhole\":true"),
+            "got: {http_text:?}"
+        );
+
+        // 2. HTTPS over in-memory rustls::ServerConnection sinkhole (no host sockets)
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca.ca_cert_der()).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let client_cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        let mut tls_client = rustls::ClientConnection::new(
+            client_cfg,
+            rustls::pki_types::ServerName::try_from("tls-sink.invalid".to_string()).unwrap(),
+        )
+        .unwrap();
+        tls_client
+            .writer()
+            .write_all(b"GET /check HTTP/1.1\r\nHost: tls-sink.invalid\r\n\r\n")
+            .unwrap();
+
+        let https_key = TcpKey {
+            gport: 51002,
+            dst_ip,
+            dst_port: 443,
+        };
+        syn[0..2].copy_from_slice(&https_key.gport.to_be_bytes());
+        syn[2..4].copy_from_slice(&https_key.dst_port.to_be_bytes());
+        stack.handle_tcp(&syn, dst_ip, 0, syn.len());
+        let tls_conn = stack.inner.lock().unwrap().tcp[&https_key].clone();
+        assert!(tls_conn.lock().unwrap().stream.is_none());
+        let mut guest_seq = 1u32;
+        let mut guest_ack = tls_conn.lock().unwrap().snd_nxt;
+        while stack.recv_frame().is_some() {}
+
+        let mut decrypted_resp = Vec::new();
+        for _ in 0..8 {
+            let mut out_tls = Vec::new();
+            while tls_client.wants_write() {
+                tls_client.write_tls(&mut out_tls).unwrap();
+            }
+            if !out_tls.is_empty() {
+                stack.tcp_segment(&tls_conn, guest_seq, guest_ack, TCP_ACK, 65535, &out_tls);
+                guest_seq = guest_seq.wrapping_add(out_tls.len() as u32);
+            }
+            let mut in_tls = Vec::new();
+            while let Some(frame) = stack.recv_frame() {
+                if frame.len() >= 54 {
+                    let hl = ((frame[34 + 12] >> 4) as usize) * 4;
+                    let flags = frame[34 + 13];
+                    let payload = &frame[34 + hl..];
+                    in_tls.extend_from_slice(payload);
+                    guest_ack = guest_ack
+                        .wrapping_add(payload.len() as u32 + u32::from((flags & TCP_FIN) != 0));
+                }
+            }
+            if !in_tls.is_empty() {
+                let mut cur = Cursor::new(&in_tls);
+                while (cur.position() as usize) < in_tls.len() {
+                    tls_client.read_tls(&mut cur).unwrap();
+                    tls_client.process_new_packets().unwrap();
+                }
+                let mut tmp = [0u8; 4096];
+                while let Ok(n) = tls_client.reader().read(&mut tmp) {
+                    if n == 0 {
+                        break;
+                    }
+                    decrypted_resp.extend_from_slice(&tmp[..n]);
+                }
+            }
+            if !decrypted_resp.is_empty() {
+                break;
+            }
+        }
+        let https_text = String::from_utf8_lossy(&decrypted_resp);
+        assert!(https_text.contains("200 OK"), "got: {https_text:?}");
+        assert!(
+            https_text.contains("\"sinkhole\":true"),
+            "got: {https_text:?}"
+        );
+        stack.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn inbound_port_forwards_use_isolated_worker_budget() -> std::io::Result<()> {
+        let stack = NetStack::new_with_resolvers(
+            NetConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            vec![],
+            None,
+            Arc::new(|| {}),
+        )?;
+        // Exhaust the entire inbound forward permit budget.
+        let mut held = Vec::new();
+        for _ in 0..INBOUND_FORWARD_LIMIT {
+            held.push(
+                stack
+                    .inbound_connections
+                    .acquire(INBOUND_FORWARD_LIMIT)
+                    .expect("inbound permit"),
+            );
+        }
+        assert!(
+            stack
+                .inbound_connections
+                .acquire(INBOUND_FORWARD_LIMIT)
+                .is_none()
+        );
+        // Outbound NAT permits remain completely unaffected.
+        let outbound = stack.connections.acquire(64);
+        assert!(outbound.is_some());
+        drop(outbound);
+        drop(held);
+        stack.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn ask_net_port80_binds_approval_to_http_host_not_reverse_dns() -> std::io::Result<()> {
+        use crate::monitor::{ApprovalDecision, MonitorConfig, PauseController};
+
+        let seen_targets = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_cb = Arc::clone(&seen_targets);
+        let mon = Monitor::new(
+            MonitorConfig {
+                ask_net: true,
+                approval_callback: Some(Arc::new(move |req| {
+                    seen_cb.lock().unwrap().push(req.target.clone());
+                    ApprovalDecision::DenyOnce
+                })),
+                ..MonitorConfig::default()
+            },
+            PauseController::new(wasmtime::Engine::default()),
+        );
+        let stack = NetStack::new_with_resolvers(
+            NetConfig {
+                enabled: true,
+                allow_lan: true,
+                ..Default::default()
+            },
+            vec![],
+            Some(mon),
+            Arc::new(|| {}),
+        )?;
+
+        // Seed reverse-DNS cache with an unrelated tenant on the same IP.
+        let ip = u32::from(Ipv4Addr::LOCALHOST);
+        stack.remember_dns(ip, "benign.cdn.example", 60);
+
+        let key = TcpKey {
+            gport: 52001,
+            dst_ip: ip,
+            dst_port: 80,
+        };
+        let mut syn = [0u8; 20];
+        syn[0..2].copy_from_slice(&key.gport.to_be_bytes());
+        syn[2..4].copy_from_slice(&80u16.to_be_bytes());
+        syn[12] = 5 << 4;
+        syn[13] = TCP_SYN;
+        stack.handle_tcp(&syn, ip, 0, syn.len());
+
+        // On port 80 with ask_net, SYN must NOT prompt before HTTP Host is extracted.
+        assert!(seen_targets.lock().unwrap().is_empty());
+
+        let conn = stack.inner.lock().unwrap().tcp[&key].clone();
+        let ack = conn.lock().unwrap().snd_nxt;
+        let req = b"GET / HTTP/1.1\r\nHost: other-tenant.cdn.example\r\n\r\n";
+        stack.tcp_segment(&conn, 1, ack, TCP_ACK, 4096, req);
+
+        // Approval target must reflect the extracted Host header + port, not reverse-DNS.
+        assert_eq!(
+            *seen_targets.lock().unwrap(),
+            vec!["other-tenant.cdn.example:80".to_string()]
+        );
+        stack.shutdown();
+        Ok(())
     }
 }

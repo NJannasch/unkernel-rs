@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 use wasmtime::{Engine, Module};
 
-const MAGIC: &[u8; 5] = b"UKCW1";
+const MAGIC: &[u8; 5] = b"UKCW2";
 const MAX_MODULE_BYTES: u64 = 256 << 20;
 
 #[cfg(windows)]

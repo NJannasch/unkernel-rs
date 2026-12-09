@@ -22,7 +22,8 @@ const CAP_SHARED: i32 = 8;
 const CAP_TABLE: i32 = 16;
 const CAP_SIMD: i32 = 32;
 const WARM_FLAG: i32 = 1;
-pub(crate) const MAX_JIT_MODULE_BYTES: usize = 1 << 20;
+pub(crate) const MAX_JIT_MODULE_BYTES: usize = 64 * 1024;
+const MAX_JIT_FUNCTIONS: u32 = 8;
 
 /// Runtime statistics for `kwemu` -> Cranelift dynamic guest block compilation.
 #[derive(Debug, Clone, Default, Serialize)]
@@ -253,6 +254,7 @@ impl SharedJitState {
             // Ensure current task is synced before bumping epoch
             self.sync_task(&mut store, engine, memory, task_jit)?;
 
+            validate_jit_wasm(wasm_bytes)?;
             let module = Module::new(engine, wasm_bytes)?;
             {
                 let mut budget = self.budget.lock().unwrap();
@@ -363,6 +365,72 @@ impl SharedJitState {
     }
 }
 
+fn validate_jit_wasm(wasm_bytes: &[u8]) -> Result<()> {
+    use wasmparser::{Operator, Parser, Payload};
+
+    if wasm_bytes.is_empty() || wasm_bytes.len() > MAX_JIT_MODULE_BYTES {
+        return Err(format_err!(
+            "JIT module size {} exceeds limit {}",
+            wasm_bytes.len(),
+            MAX_JIT_MODULE_BYTES
+        ));
+    }
+
+    let mut defined_functions: u32 = 0;
+    for payload in Parser::new(0).parse_all(wasm_bytes) {
+        match payload? {
+            Payload::MemorySection(_) => {
+                return Err(format_err!("JIT module must not define local memories"));
+            }
+            Payload::TableSection(_) => {
+                return Err(format_err!("JIT module must not define local tables"));
+            }
+            Payload::StartSection { .. } => {
+                return Err(format_err!("JIT module must not define a start section"));
+            }
+            Payload::FunctionSection(reader) if reader.count() > MAX_JIT_FUNCTIONS => {
+                return Err(format_err!(
+                    "JIT module defines {} functions (max {MAX_JIT_FUNCTIONS})",
+                    reader.count()
+                ));
+            }
+            Payload::CodeSectionStart { count, .. } if count > MAX_JIT_FUNCTIONS => {
+                return Err(format_err!(
+                    "JIT module code section has {count} functions (max {MAX_JIT_FUNCTIONS})"
+                ));
+            }
+            Payload::CodeSectionEntry(body) => {
+                defined_functions = defined_functions.saturating_add(1);
+                if defined_functions > MAX_JIT_FUNCTIONS {
+                    return Err(format_err!(
+                        "JIT module exceeds {MAX_JIT_FUNCTIONS} defined functions"
+                    ));
+                }
+                let mut ops = body.get_operators_reader()?;
+                while !ops.eof() {
+                    match ops.read()? {
+                        Operator::MemoryGrow { .. } => {
+                            return Err(format_err!("JIT module forbids memory.grow"));
+                        }
+                        Operator::TableGrow { .. } => {
+                            return Err(format_err!("JIT module forbids table.grow"));
+                        }
+                        Operator::MemoryAtomicWait32 { .. } => {
+                            return Err(format_err!("JIT module forbids memory.atomic.wait32"));
+                        }
+                        Operator::MemoryAtomicWait64 { .. } => {
+                            return Err(format_err!("JIT module forbids memory.atomic.wait64"));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn instantiate_jit_module<T: 'static>(
     mut store: impl AsContextMut<Data = T>,
     _engine: &Engine,
@@ -398,5 +466,202 @@ mod budget_tests {
         budget.instances = 65_535;
         assert!(budget.instance());
         assert!(!budget.instance());
+    }
+
+    fn build_test_module(
+        num_funcs: u32,
+        add_memory: bool,
+        add_table: bool,
+        add_start: bool,
+        body_ops: &[wasm_encoder::Instruction<'_>],
+    ) -> Vec<u8> {
+        use wasm_encoder::{
+            CodeSection, EntityType, ExportKind, ExportSection, Function, FunctionSection,
+            ImportSection, Instruction, MemoryType, Module, RefType, StartSection, TableSection,
+            TableType, TypeSection, ValType,
+        };
+
+        let mut module = Module::new();
+        let mut types = TypeSection::new();
+        types.ty().function([], []);
+        module.section(&types);
+
+        let mut imports = ImportSection::new();
+        imports.import(
+            "env",
+            "memory",
+            MemoryType {
+                minimum: 1,
+                maximum: Some(1),
+                memory64: false,
+                shared: true,
+                page_size_log2: None,
+            },
+        );
+        imports.import(
+            "env",
+            "table",
+            TableType {
+                element_type: RefType::FUNCREF,
+                minimum: 1,
+                maximum: None,
+                table64: false,
+                shared: false,
+            },
+        );
+        module.section(&imports);
+
+        let mut funcs = FunctionSection::new();
+        for _ in 0..num_funcs {
+            funcs.function(0);
+        }
+        module.section(&funcs);
+
+        if add_table {
+            let mut tables = TableSection::new();
+            tables.table(TableType {
+                element_type: RefType::FUNCREF,
+                minimum: 1,
+                maximum: None,
+                table64: false,
+                shared: false,
+            });
+            module.section(&tables);
+        }
+
+        if add_memory {
+            let mut mems = wasm_encoder::MemorySection::new();
+            mems.memory(MemoryType {
+                minimum: 1,
+                maximum: Some(1),
+                memory64: false,
+                shared: false,
+                page_size_log2: None,
+            });
+            module.section(&mems);
+        }
+
+        let mut exports = ExportSection::new();
+        if num_funcs > 0 {
+            exports.export("f", ExportKind::Func, 0);
+        }
+        module.section(&exports);
+
+        if add_start && num_funcs > 0 {
+            module.section(&StartSection { function_index: 0 });
+        }
+
+        let mut code = CodeSection::new();
+        for i in 0..num_funcs {
+            let mut f = Function::new(Vec::<(u32, ValType)>::new());
+            if i == 0 {
+                for op in body_ops {
+                    f.instruction(op);
+                }
+            }
+            f.instruction(&Instruction::End);
+            code.function(&f);
+        }
+        module.section(&code);
+        let _ = EntityType::Global(wasm_encoder::GlobalType {
+            val_type: ValType::I32,
+            mutable: false,
+            shared: false,
+        });
+        module.finish()
+    }
+
+    #[test]
+    fn jit_validation_enforces_structural_and_opcode_invariants() {
+        use wasm_encoder::{Instruction, MemArg};
+
+        let valid = build_test_module(1, false, false, false, &[Instruction::Nop]);
+        assert!(validate_jit_wasm(&valid).is_ok());
+
+        let max_funcs = build_test_module(8, false, false, false, &[Instruction::Nop]);
+        assert!(validate_jit_wasm(&max_funcs).is_ok());
+
+        let too_many_funcs = build_test_module(9, false, false, false, &[Instruction::Nop]);
+        assert!(validate_jit_wasm(&too_many_funcs).is_err());
+
+        let with_memory = build_test_module(1, true, false, false, &[Instruction::Nop]);
+        assert!(validate_jit_wasm(&with_memory).is_err());
+
+        let with_table = build_test_module(1, false, true, false, &[Instruction::Nop]);
+        assert!(validate_jit_wasm(&with_table).is_err());
+
+        let with_start = build_test_module(1, false, false, true, &[Instruction::Nop]);
+        assert!(validate_jit_wasm(&with_start).is_err());
+
+        let with_mem_grow = build_test_module(
+            1,
+            false,
+            false,
+            false,
+            &[
+                Instruction::I32Const(1),
+                Instruction::MemoryGrow(0),
+                Instruction::Drop,
+            ],
+        );
+        assert!(validate_jit_wasm(&with_mem_grow).is_err());
+
+        let with_table_grow = build_test_module(
+            1,
+            false,
+            false,
+            false,
+            &[
+                Instruction::RefNull(wasm_encoder::HeapType::Abstract {
+                    shared: false,
+                    ty: wasm_encoder::AbstractHeapType::Func,
+                }),
+                Instruction::I32Const(1),
+                Instruction::TableGrow(0),
+                Instruction::Drop,
+            ],
+        );
+        assert!(validate_jit_wasm(&with_table_grow).is_err());
+
+        let with_wait32 = build_test_module(
+            1,
+            false,
+            false,
+            false,
+            &[
+                Instruction::I32Const(0),
+                Instruction::I32Const(0),
+                Instruction::I64Const(-1),
+                Instruction::MemoryAtomicWait32(MemArg {
+                    offset: 0,
+                    align: 2,
+                    memory_index: 0,
+                }),
+                Instruction::Drop,
+            ],
+        );
+        assert!(validate_jit_wasm(&with_wait32).is_err());
+
+        let with_wait64 = build_test_module(
+            1,
+            false,
+            false,
+            false,
+            &[
+                Instruction::I32Const(0),
+                Instruction::I64Const(0),
+                Instruction::I64Const(-1),
+                Instruction::MemoryAtomicWait64(MemArg {
+                    offset: 0,
+                    align: 3,
+                    memory_index: 0,
+                }),
+                Instruction::Drop,
+            ],
+        );
+        assert!(validate_jit_wasm(&with_wait64).is_err());
+
+        let oversized = vec![0u8; MAX_JIT_MODULE_BYTES + 1];
+        assert!(validate_jit_wasm(&oversized).is_err());
     }
 }

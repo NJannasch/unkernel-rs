@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use wasmtime::error::Context;
 use wasmtime::{Engine, Module, Result, bail, format_err};
 
@@ -39,6 +39,64 @@ pub const DEFAULT_DEBIAN_SHA256: &str =
 const RELEASE_REPO: &str = "pithings/unkernel";
 const MAX_BUNDLE_BYTES: u64 = 256 << 20;
 const MAX_DISTRO_BYTES: u64 = 4 << 30;
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(60);
+const HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn http_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(HTTP_CONNECT_TIMEOUT)
+        .timeout_read(HTTP_READ_TIMEOUT)
+        .timeout_write(HTTP_WRITE_TIMEOUT)
+        .user_agent("unkernel-rs/0.11")
+        .build()
+}
+
+fn parse_artifact_base_url(raw: &str) -> Result<Option<String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let parsed = url::Url::parse(trimmed)
+        .with_context(|| format!("invalid UNKERNEL_RS_ARTIFACT_BASE_URL {trimmed:?}"))?;
+    match parsed.scheme() {
+        "http" | "https" => Ok(Some(trimmed.trim_end_matches('/').to_string())),
+        scheme => {
+            bail!("UNKERNEL_RS_ARTIFACT_BASE_URL must use http or https scheme (got {scheme:?})")
+        }
+    }
+}
+
+fn artifact_base_url() -> Result<Option<String>> {
+    match std::env::var("UNKERNEL_RS_ARTIFACT_BASE_URL") {
+        Ok(raw) => parse_artifact_base_url(&raw),
+        Err(_) => Ok(None),
+    }
+}
+
+fn bundle_urls(version: &str, base_override: Option<&str>) -> Vec<String> {
+    if let Some(base) = base_override {
+        return vec![format!("{base}/v{version}/unkernel.wasm")];
+    }
+    vec![
+        format!("https://cdn.jsdelivr.net/npm/unkernel@{version}/dist/unkernel.wasm"),
+        format!("https://unpkg.com/unkernel@{version}/dist/unkernel.wasm"),
+    ]
+}
+
+fn distro_base_url(version: &str, base_override: Option<&str>) -> String {
+    if let Some(base) = base_override {
+        return format!("{base}/v{version}/");
+    }
+    format!("https://github.com/{RELEASE_REPO}/releases/download/v{version}/")
+}
+
+fn freebsd_base_url(base_override: Option<&str>) -> String {
+    if let Some(base) = base_override {
+        return format!("{base}/freebsd/");
+    }
+    "https://freebsd.deglitch.com/".to_string()
+}
 
 fn validate_version(version: &str) -> Result<()> {
     if version.len() > 128
@@ -271,8 +329,9 @@ fn download_to_file(
     fs::create_dir_all(parent).with_context(|| format!("mkdir {}", parent.display()))?;
     let mut last_err = None;
 
+    let agent = http_agent();
     for url in urls {
-        match ureq::get(url).set("User-Agent", "unkernel-rs/0.1").call() {
+        match agent.get(url).call() {
             Ok(resp) => {
                 let mut reader = resp.into_reader();
                 let mut out = tempfile::NamedTempFile::new_in(parent)?;
@@ -375,10 +434,8 @@ fn resolve_bundle(
         );
     }
 
-    let urls = vec![
-        format!("https://cdn.jsdelivr.net/npm/unkernel@{version}/dist/unkernel.wasm"),
-        format!("https://unpkg.com/unkernel@{version}/dist/unkernel.wasm"),
-    ];
+    let base_override = artifact_base_url()?;
+    let urls = bundle_urls(version, base_override.as_deref());
     download_to_file(&urls, &cached, &expected_sha, None)?;
     Ok((cached, Some(expected_sha)))
 }
@@ -456,7 +513,8 @@ pub fn resolve_distro_path(
         bail!("invalid distro name {name:?} (expected [a-z0-9]+)");
     }
 
-    let base = format!("https://github.com/{RELEASE_REPO}/releases/download/v{version}/");
+    let base_override = artifact_base_url()?;
+    let base = distro_base_url(version, base_override.as_deref());
     let pin = distro_pin(version, name)?;
     let entry = match (version, name) {
         (DEFAULT_UNKERNEL_VERSION, "alpine") => DistroEntry {
@@ -520,8 +578,8 @@ fn cached_distro_matches(path: &Path, entry: &DistroEntry) -> bool {
 
 fn fetch_distro_entry(base: &str, name: &str) -> Result<DistroEntry> {
     let index_url = format!("{base}distros.json");
-    let index_text = ureq::get(&index_url)
-        .set("User-Agent", "unkernel-rs/0.1")
+    let index_text = http_agent()
+        .get(&index_url)
         .call()
         .with_context(|| format!("GET {index_url}"))?
         .into_string()
@@ -563,7 +621,8 @@ fn prepare_freebsd_artifacts(
     epoch_enabled: bool,
     cache_mode: KernelCacheMode,
 ) -> Result<ResolvedArtifacts> {
-    const FREEBSD_BASE: &str = "https://freebsd.deglitch.com/";
+    let base_override = artifact_base_url()?;
+    let freebsd_base = freebsd_base_url(base_override.as_deref());
     let fb_dir = cache_root.join("freebsd");
     fs::create_dir_all(&fb_dir).with_context(|| format!("mkdir {}", fb_dir.display()))?;
     let kernel_path = fb_dir.join("freebsd.wasm");
@@ -599,7 +658,7 @@ fn prepare_freebsd_artifacts(
             );
         }
         download_to_file(
-            &[format!("{FREEBSD_BASE}{filename}")],
+            &[format!("{freebsd_base}{filename}")],
             path,
             sha,
             Some(size),
@@ -725,19 +784,14 @@ pub fn prepare_artifacts_for_cpus(
     };
     let smp = cpus > 1;
     let cwasm_path = ver_dir.join(format!(
-        "unkernel-smp-{cache_id}-wt48-mg1{}-{}-ep{}.cwasm",
-        if smp { "-wait1" } else { "" },
+        "unkernel-smp-{cache_id}-wt48-mg1-wait2-{}-ep{}.cwasm",
         std::env::consts::ARCH,
         u8::from(epoch_enabled),
     ));
     let parts = BundleParts::parse(&bundle_bytes)?;
     let (module, from_cwasm_cache) = load_or_compile(engine, &cwasm_path, cache_mode, || {
         let wasm = crate::kwpatch::ensure_mutable_globals_exported(&parts.smp_kernel()?)?;
-        let wasm = if smp {
-            crate::kernel_wait::interruptible_kernel(&wasm)?
-        } else {
-            wasm
-        };
+        let wasm = crate::kernel_wait::interruptible_kernel(&wasm)?;
         Module::new(engine, wasm)
     })?;
     if smp && module.get_export("kw_secondary_entry").is_none() {
@@ -870,5 +924,93 @@ mod tests {
         for version in ["", "../local", "1/test", "1\\test", "1?x", "1."] {
             assert!(validate_version(version).is_err());
         }
+    }
+
+    #[test]
+    fn artifact_base_url_override_validates_and_rewrites_urls() -> Result<()> {
+        assert_eq!(parse_artifact_base_url("")?, None);
+        assert_eq!(parse_artifact_base_url("   ")?, None);
+        assert_eq!(
+            parse_artifact_base_url("https://mirror.internal/unkernel/")?,
+            Some("https://mirror.internal/unkernel".to_string())
+        );
+        assert_eq!(
+            parse_artifact_base_url("http://127.0.0.1:8080/mirror")?,
+            Some("http://127.0.0.1:8080/mirror".to_string())
+        );
+        assert!(parse_artifact_base_url("file:///etc/passwd").is_err());
+        assert!(parse_artifact_base_url("not-a-url").is_err());
+
+        let base = Some("https://mirror.internal/unkernel");
+        assert_eq!(
+            bundle_urls("1.2.3", base),
+            vec!["https://mirror.internal/unkernel/v1.2.3/unkernel.wasm"]
+        );
+        assert_eq!(
+            distro_base_url("1.2.3", base),
+            "https://mirror.internal/unkernel/v1.2.3/"
+        );
+        assert_eq!(
+            freebsd_base_url(base),
+            "https://mirror.internal/unkernel/freebsd/"
+        );
+        assert_eq!(bundle_urls("1.2.3", None).len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn mirror_download_still_enforces_pinned_sha256() -> Result<()> {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let payload = b"verified-mirror-artifact";
+        let good_sha = sha256_hex(payload);
+        let bad_sha = sha256_hex(b"different-artifact");
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut req = [0u8; 1024];
+                    let _ = stream.read(&mut req);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.write_all(payload);
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir()?;
+        let url = format!("http://{addr}/v1.0/unkernel.wasm");
+        let ok_dest = dir.path().join("ok.wasm");
+        download_to_file(std::slice::from_ref(&url), &ok_dest, &good_sha, None)?;
+        assert_eq!(fs::read(&ok_dest)?, payload);
+
+        let bad_dest = dir.path().join("bad.wasm");
+        assert!(download_to_file(std::slice::from_ref(&url), &bad_dest, &bad_sha, None).is_err());
+        assert!(!bad_dest.exists());
+        let _ = server.join();
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_cwasm_magic_is_rejected_and_recompiled() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("legacy-kernel.cwasm");
+        let engine = Engine::default();
+        let compile = || Module::new(&engine, b"\0asm\x01\0\0\0");
+        // Seed a fake v1 ("UKCW1") cache file and confirm load_or_compile treats it as a miss.
+        fs::write(&path, b"UKCW1legacy-payload")?;
+        let (_, hit) = load_or_compile(&engine, &path, KernelCacheMode::Reuse, compile)?;
+        assert!(!hit);
+        if native::key_for(&path).is_some() {
+            let bytes = fs::read(&path)?;
+            assert!(bytes.starts_with(b"UKCW2"));
+        }
+        Ok(())
     }
 }

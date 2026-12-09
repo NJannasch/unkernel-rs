@@ -1468,6 +1468,11 @@ impl MitmCa {
         &self.ca_cert_pem
     }
 
+    #[cfg(test)]
+    pub(crate) fn ca_cert_der(&self) -> CertificateDer<'static> {
+        self.ca_cert_der.clone()
+    }
+
     pub fn server_config_for(&self, host_or_ip: &str) -> Result<Arc<ServerConfig>> {
         if host_or_ip.is_empty()
             || host_or_ip.len() > 253
@@ -1546,7 +1551,14 @@ impl MitmCa {
             .map_err(|e| format_err!("rustls ServerName: {e}"))?;
         let client = ClientConnection::new(self.upstream_client_config.clone(), server_name)
             .map_err(|e| format_err!("rustls ClientConnection: {e}"))?;
-        Ok(MitmSession { server, client })
+        Ok(MitmSession {
+            server,
+            client,
+            pending_to_upstream: VecDeque::new(),
+            pending_to_guest: VecDeque::new(),
+            guest_eof_pending: false,
+            upstream_eof_pending: false,
+        })
     }
 }
 
@@ -1557,52 +1569,148 @@ pub struct MitmStep {
     pub decrypted: Vec<u8>,
 }
 
+const MAX_MITM_PENDING_BYTES: usize = 8 * 1024 * 1024;
+const MITM_WRITE_CHUNK: usize = 16 * 1024;
+
+fn drain_tls_reader<R: Read>(mut reader: R, out: &mut Vec<u8>) {
+    let mut tmp = [0u8; 8192];
+    loop {
+        match reader.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&tmp[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(_) => break,
+        }
+    }
+}
+
 /// Sans-I/O transparent TLS MITM bridge (`guest <-> ServerConnection <-> ClientConnection <-> upstream`).
 pub struct MitmSession {
     server: ServerConnection,
     client: ClientConnection,
+    pending_to_upstream: VecDeque<u8>,
+    pending_to_guest: VecDeque<u8>,
+    guest_eof_pending: bool,
+    upstream_eof_pending: bool,
 }
 
 impl MitmSession {
-    /// Feed encrypted bytes arriving from the guest VM.
-    pub fn on_guest_tx(&mut self, data: &[u8]) -> Result<MitmStep> {
+    fn flush_server_out(&mut self, to_guest: &mut Vec<u8>) {
+        while self.server.wants_write() {
+            let _ = self.server.write_tls(to_guest);
+        }
+        if self.server.is_handshaking() {
+            return;
+        }
+        while !self.pending_to_guest.is_empty() {
+            let (head, _) = self.pending_to_guest.as_slices();
+            let chunk_len = head.len().min(MITM_WRITE_CHUNK);
+            let wrote = self
+                .server
+                .writer()
+                .write(&head[..chunk_len])
+                .unwrap_or_default();
+            if wrote > 0 {
+                self.pending_to_guest.drain(..wrote);
+                while self.server.wants_write() {
+                    let _ = self.server.write_tls(to_guest);
+                }
+            } else {
+                while self.server.wants_write() {
+                    let _ = self.server.write_tls(to_guest);
+                }
+                break;
+            }
+        }
+        if self.upstream_eof_pending && self.pending_to_guest.is_empty() {
+            self.upstream_eof_pending = false;
+            self.server.send_close_notify();
+            while self.server.wants_write() {
+                let _ = self.server.write_tls(to_guest);
+            }
+        }
+    }
+
+    fn flush_client_out(&mut self, to_upstream: &mut Vec<u8>) {
+        while self.client.wants_write() {
+            let _ = self.client.write_tls(to_upstream);
+        }
+        if self.client.is_handshaking() {
+            return;
+        }
+        while !self.pending_to_upstream.is_empty() {
+            let (head, _) = self.pending_to_upstream.as_slices();
+            let chunk_len = head.len().min(MITM_WRITE_CHUNK);
+            let wrote = self
+                .client
+                .writer()
+                .write(&head[..chunk_len])
+                .unwrap_or_default();
+            if wrote > 0 {
+                self.pending_to_upstream.drain(..wrote);
+                while self.client.wants_write() {
+                    let _ = self.client.write_tls(to_upstream);
+                }
+            } else {
+                while self.client.wants_write() {
+                    let _ = self.client.write_tls(to_upstream);
+                }
+                break;
+            }
+        }
+        if self.guest_eof_pending && self.pending_to_upstream.is_empty() {
+            self.guest_eof_pending = false;
+            self.client.send_close_notify();
+            while self.client.wants_write() {
+                let _ = self.client.write_tls(to_upstream);
+            }
+        }
+    }
+
+    /// Decrypt guest TLS records and produce any server-side TLS handshake/response bytes
+    /// without yet forwarding the decrypted application payload upstream.
+    pub fn receive_guest_tx(&mut self, data: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+        let mut decrypted = Vec::new();
         let mut cursor = Cursor::new(data);
         while (cursor.position() as usize) < data.len() {
             let n = self
                 .server
                 .read_tls(&mut cursor)
                 .map_err(|e| format_err!("mitm server read_tls: {e}"))?;
-            if n == 0 {
-                break;
-            }
             self.server
                 .process_new_packets()
                 .map_err(|e| format_err!("mitm server process: {e}"))?;
-        }
-
-        let mut decrypted = Vec::new();
-        let mut tmp = [0u8; 8192];
-        loop {
-            match self.server.reader().read(&mut tmp) {
-                Ok(0) => break,
-                Ok(n) => decrypted.extend_from_slice(&tmp[..n]),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(_) => break,
+            drain_tls_reader(self.server.reader(), &mut decrypted);
+            if n == 0 {
+                break;
             }
-        }
-        if !decrypted.is_empty() {
-            let _ = self.client.writer().write_all(&decrypted);
         }
 
         let mut to_guest = Vec::new();
-        while self.server.wants_write() {
-            let _ = self.server.write_tls(&mut to_guest);
-        }
-        let mut to_upstream = Vec::new();
-        while self.client.wants_write() {
-            let _ = self.client.write_tls(&mut to_upstream);
-        }
+        self.flush_server_out(&mut to_guest);
+        Ok((decrypted, to_guest))
+    }
 
+    /// Queue validated guest plaintext for encryption and drain any ready upstream TLS records.
+    pub fn queue_upstream_tx(&mut self, plaintext: &[u8]) -> Result<Vec<u8>> {
+        if self
+            .pending_to_upstream
+            .len()
+            .saturating_add(plaintext.len())
+            > MAX_MITM_PENDING_BYTES
+        {
+            return Err(format_err!("mitm upstream pending buffer limit exceeded"));
+        }
+        self.pending_to_upstream.extend(plaintext);
+        let mut to_upstream = Vec::new();
+        self.flush_client_out(&mut to_upstream);
+        Ok(to_upstream)
+    }
+
+    /// Feed encrypted bytes arriving from the guest VM.
+    pub fn on_guest_tx(&mut self, data: &[u8]) -> Result<MitmStep> {
+        let (decrypted, to_guest) = self.receive_guest_tx(data)?;
+        let to_upstream = self.queue_upstream_tx(&decrypted)?;
         Ok(MitmStep {
             to_guest,
             to_upstream,
@@ -1612,42 +1720,31 @@ impl MitmSession {
 
     /// Feed encrypted bytes arriving from the remote upstream server.
     pub fn on_upstream_rx(&mut self, data: &[u8]) -> Result<MitmStep> {
+        let mut decrypted = Vec::new();
         let mut cursor = Cursor::new(data);
         while (cursor.position() as usize) < data.len() {
             let n = self
                 .client
                 .read_tls(&mut cursor)
                 .map_err(|e| format_err!("mitm client read_tls: {e}"))?;
-            if n == 0 {
-                break;
-            }
             self.client
                 .process_new_packets()
                 .map_err(|e| format_err!("mitm client process: {e}"))?;
-        }
-
-        let mut decrypted = Vec::new();
-        let mut tmp = [0u8; 8192];
-        loop {
-            match self.client.reader().read(&mut tmp) {
-                Ok(0) => break,
-                Ok(n) => decrypted.extend_from_slice(&tmp[..n]),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(_) => break,
+            drain_tls_reader(self.client.reader(), &mut decrypted);
+            if n == 0 {
+                break;
             }
         }
-        if !decrypted.is_empty() {
-            let _ = self.server.writer().write_all(&decrypted);
+
+        if self.pending_to_guest.len().saturating_add(decrypted.len()) > MAX_MITM_PENDING_BYTES {
+            return Err(format_err!("mitm guest pending buffer limit exceeded"));
         }
+        self.pending_to_guest.extend(&decrypted);
 
         let mut to_upstream = Vec::new();
-        while self.client.wants_write() {
-            let _ = self.client.write_tls(&mut to_upstream);
-        }
+        self.flush_client_out(&mut to_upstream);
         let mut to_guest = Vec::new();
-        while self.server.wants_write() {
-            let _ = self.server.write_tls(&mut to_guest);
-        }
+        self.flush_server_out(&mut to_guest);
 
         Ok(MitmStep {
             to_guest,
@@ -1658,21 +1755,17 @@ impl MitmSession {
 
     /// Flush TLS close_notify when the guest closes write half.
     pub fn on_guest_eof(&mut self) -> Vec<u8> {
-        self.client.send_close_notify();
+        self.guest_eof_pending = true;
         let mut to_upstream = Vec::new();
-        while self.client.wants_write() {
-            let _ = self.client.write_tls(&mut to_upstream);
-        }
+        self.flush_client_out(&mut to_upstream);
         to_upstream
     }
 
     /// Flush TLS close_notify when upstream closes.
     pub fn on_upstream_eof(&mut self) -> Vec<u8> {
-        self.server.send_close_notify();
+        self.upstream_eof_pending = true;
         let mut to_guest = Vec::new();
-        while self.server.wants_write() {
-            let _ = self.server.write_tls(&mut to_guest);
-        }
+        self.flush_server_out(&mut to_guest);
         to_guest
     }
 }
@@ -1965,6 +2058,124 @@ mod tests {
 
         assert!(String::from_utf8_lossy(&seen_tx).contains("SECRET=abc"));
         assert!(String::from_utf8_lossy(&seen_rx).contains("HTTP/1.1 200 OK"));
+    }
+
+    #[test]
+    fn mitm_session_preserves_large_guest_uploads_beyond_64kib() {
+        let ca = MitmCa::generate(true).expect("generate MITM CA");
+        let mut guest_roots = RootCertStore::empty();
+        guest_roots.add(ca.ca_cert_der.clone()).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let guest_cfg = Arc::new(
+            ClientConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(guest_roots)
+                .with_no_client_auth(),
+        );
+        let mut guest = ClientConnection::new(
+            guest_cfg,
+            ServerName::try_from("upload.lab.local".to_string()).unwrap(),
+        )
+        .unwrap();
+
+        let up_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let up_cert = CertificateParams::new(vec!["upload.lab.local".to_string()])
+            .unwrap()
+            .self_signed(&up_key)
+            .unwrap();
+        let up_srv_cfg = Arc::new(
+            ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![CertificateDer::from(up_cert.der().to_vec())],
+                    PrivateKeyDer::try_from(up_key.serialize_der()).unwrap(),
+                )
+                .unwrap(),
+        );
+        let mut upstream = ServerConnection::new(up_srv_cfg).unwrap();
+        let mut mitm = ca.start_session("upload.lab.local").unwrap();
+
+        // First complete the guest-to-MITM handshake while delaying upstream handshake,
+        // then upload >64 KiB (192 KiB) so plaintext queues across the handshake boundary.
+        let payload: Vec<u8> = (0..(192 * 1024))
+            .map(|i| ((i * 31 + 7) & 0xff) as u8)
+            .collect();
+        let mut delayed_to_upstream = Vec::new();
+        for _ in 0..4 {
+            let mut g2m = Vec::new();
+            while guest.wants_write() {
+                guest.write_tls(&mut g2m).unwrap();
+            }
+            if !g2m.is_empty() {
+                let step = mitm.on_guest_tx(&g2m).unwrap();
+                delayed_to_upstream.extend_from_slice(&step.to_upstream);
+                if !step.to_guest.is_empty() {
+                    let mut c = Cursor::new(&step.to_guest);
+                    while (c.position() as usize) < step.to_guest.len() {
+                        guest.read_tls(&mut c).unwrap();
+                        guest.process_new_packets().unwrap();
+                    }
+                }
+            }
+        }
+        assert!(!guest.is_handshaking());
+
+        // Stream the full 192 KiB upload from guest into MITM before upstream even replies.
+        let mut offset = 0;
+        while offset < payload.len() {
+            let end = (offset + 16_384).min(payload.len());
+            guest.writer().write_all(&payload[offset..end]).unwrap();
+            offset = end;
+            let mut g2m = Vec::new();
+            while guest.wants_write() {
+                guest.write_tls(&mut g2m).unwrap();
+            }
+            let step = mitm.on_guest_tx(&g2m).unwrap();
+            delayed_to_upstream.extend_from_slice(&step.to_upstream);
+        }
+
+        // Now deliver the upstream handshake and verify every single uploaded byte arrives intact.
+        let mut received_upstream = Vec::new();
+        if !delayed_to_upstream.is_empty() {
+            let mut c = Cursor::new(&delayed_to_upstream);
+            while (c.position() as usize) < delayed_to_upstream.len() {
+                upstream.read_tls(&mut c).unwrap();
+                upstream.process_new_packets().unwrap();
+                drain_tls_reader(upstream.reader(), &mut received_upstream);
+            }
+        }
+        for _ in 0..16 {
+            let mut u2m = Vec::new();
+            while upstream.wants_write() {
+                upstream.write_tls(&mut u2m).unwrap();
+            }
+            if !u2m.is_empty() {
+                let step = mitm.on_upstream_rx(&u2m).unwrap();
+                if !step.to_upstream.is_empty() {
+                    let mut c = Cursor::new(&step.to_upstream);
+                    while (c.position() as usize) < step.to_upstream.len() {
+                        upstream.read_tls(&mut c).unwrap();
+                        upstream.process_new_packets().unwrap();
+                        drain_tls_reader(upstream.reader(), &mut received_upstream);
+                    }
+                }
+                if !step.to_guest.is_empty() {
+                    let mut c = Cursor::new(&step.to_guest);
+                    while (c.position() as usize) < step.to_guest.len() {
+                        guest.read_tls(&mut c).unwrap();
+                        guest.process_new_packets().unwrap();
+                    }
+                }
+            }
+            if received_upstream.len() == payload.len() {
+                break;
+            }
+        }
+        assert_eq!(received_upstream.len(), payload.len());
+        assert_eq!(received_upstream, payload);
     }
 
     #[test]

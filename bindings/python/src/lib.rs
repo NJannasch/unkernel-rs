@@ -38,13 +38,42 @@ fn json_str_to_py(py: Python<'_>, json_str: &str) -> PyResult<Py<PyAny>> {
     Ok(obj.unbind())
 }
 
+const MAX_VSOCK_READ_BYTES: usize = 16 * 1024 * 1024;
+
+fn deadline_from_ms(timeout_ms: Option<u64>) -> PyResult<Option<std::time::Instant>> {
+    match timeout_ms {
+        Some(ms) => std::time::Instant::now()
+            .checked_add(Duration::from_millis(ms))
+            .map(Some)
+            .ok_or_else(|| PyValueError::new_err("timeout_ms exceeds representable deadline")),
+        None => Ok(None),
+    }
+}
+
+fn open_keylog_file(path: &str) -> PyResult<Arc<Mutex<std::fs::File>>> {
+    let p = PathBuf::from(path);
+    if let Some(parent) = p.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(to_py_err)?;
+    }
+    let f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&p)
+        .map_err(to_py_err)?;
+    Ok(Arc::new(Mutex::new(f)))
+}
+
 fn make_audit_callback(cb: Py<PyAny>) -> unkernel_rs::AuditCallback {
     let cb = Arc::new(cb);
     Arc::new(move |ev: AuditEvent| {
         if let Ok(json_str) = serde_json::to_string(&ev) {
-            Python::attach(|py| {
-                if let Ok(dict) = json_str_to_py(py, &json_str) {
-                    let _ = cb.call1(py, (dict,));
+            let _ = Python::try_attach(|py| {
+                if let Ok(dict) = json_str_to_py(py, &json_str)
+                    && let Err(err) = cb.call1(py, (dict,))
+                {
+                    err.write_unraisable(py, None);
                 }
             });
         }
@@ -58,7 +87,7 @@ fn make_approval_callback(cb: Py<PyAny>) -> unkernel_rs::ApprovalCallback {
             Ok(s) => s,
             Err(_) => return ApprovalDecision::DenyOnce,
         };
-        Python::attach(|py| {
+        Python::try_attach(|py| {
             let Ok(dict) = json_str_to_py(py, &json_str) else {
                 return ApprovalDecision::DenyOnce;
             };
@@ -76,9 +105,13 @@ fn make_approval_callback(cb: Py<PyAny>) -> unkernel_rs::ApprovalCallback {
                         ApprovalDecision::DenyOnce
                     }
                 }
-                Err(_) => ApprovalDecision::DenyOnce,
+                Err(err) => {
+                    err.write_unraisable(py, None);
+                    ApprovalDecision::DenyOnce
+                }
             }
         })
+        .unwrap_or(ApprovalDecision::DenyOnce)
     })
 }
 
@@ -93,8 +126,9 @@ fn build_net_config(
     mitm_tls: bool,
     mitm_insecure_upstream: bool,
     sinkhole: bool,
+    ask_net: bool,
 ) -> PyResult<NetConfig> {
-    let (deny_all_egress, allow_hosts) = match allow_hosts {
+    let (explicit_empty_allow_hosts, allow_hosts) = match allow_hosts {
         Some(v) if v.is_empty() => (true, v),
         Some(v) => (false, v),
         None => (false, Vec::new()),
@@ -105,30 +139,13 @@ fn build_net_config(
             parsed_fwds.push(PortForward::parse(&spec).map_err(PyValueError::new_err)?);
         }
     }
-    let enabled = net
-        || sinkhole
-        || deny_all_egress
-        || !allow_hosts.is_empty()
-        || !parsed_fwds.is_empty()
-        || allow_lan
-        || vmi_tls
-        || mitm_tls;
-    let tls_keylog_file = if let Some(path) = tls_keylog {
-        let p = PathBuf::from(&path);
-        if let Some(parent) = p.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).map_err(to_py_err)?;
-        }
-        let f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&p)
-            .map_err(to_py_err)?;
-        Some(Arc::new(Mutex::new(f)))
-    } else {
-        None
-    };
+    let tls_keylog_file = tls_keylog.as_deref().map(open_keylog_file).transpose()?;
+    let vmi_tls = vmi_tls || tls_keylog_file.is_some();
+    let explicit_egress =
+        net || sinkhole || !allow_hosts.is_empty() || vmi_tls || mitm_tls || ask_net;
+    let has_port_forwards = !parsed_fwds.is_empty();
+    let deny_all_egress = explicit_empty_allow_hosts || (has_port_forwards && !explicit_egress);
+    let enabled = explicit_egress || deny_all_egress || has_port_forwards;
     Ok(NetConfig {
         enabled,
         allow_lan,
@@ -141,6 +158,163 @@ fn build_net_config(
         mitm_tls,
         mitm_insecure_upstream,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn patch_net_config(
+    base: &NetConfig,
+    net: Option<bool>,
+    allow_lan: Option<bool>,
+    allow_hosts: Option<Vec<String>>,
+    port_forwards: Option<Vec<String>>,
+    vmi_tls: Option<bool>,
+    tls_keylog: Option<String>,
+    mitm_tls: Option<bool>,
+    mitm_insecure_upstream: Option<bool>,
+    sinkhole: Option<bool>,
+    ask_net: Option<bool>,
+) -> PyResult<Option<NetConfig>> {
+    let any_net_override = net.is_some()
+        || allow_lan.is_some()
+        || allow_hosts.is_some()
+        || port_forwards.is_some()
+        || vmi_tls.is_some()
+        || tls_keylog.is_some()
+        || mitm_tls.is_some()
+        || mitm_insecure_upstream.is_some()
+        || sinkhole.is_some()
+        || matches!(ask_net, Some(true));
+    if !any_net_override {
+        return Ok(None);
+    }
+
+    let mut cfg = base.clone();
+    let explicit_empty_allow_hosts = allow_hosts.as_ref().is_some_and(|v| v.is_empty());
+    let explicit_egress_override = matches!(net, Some(true))
+        || matches!(sinkhole, Some(true))
+        || allow_hosts.as_ref().is_some_and(|v| !v.is_empty())
+        || matches!(vmi_tls, Some(true))
+        || tls_keylog.is_some()
+        || matches!(mitm_tls, Some(true))
+        || matches!(ask_net, Some(true));
+
+    if let Some(v) = allow_lan {
+        cfg.allow_lan = v;
+    }
+    if let Some(hosts) = allow_hosts {
+        if hosts.is_empty() {
+            cfg.deny_all_egress = true;
+            cfg.allow_hosts = hosts;
+        } else {
+            cfg.deny_all_egress = false;
+            cfg.allow_hosts = hosts;
+        }
+    }
+    if let Some(specs) = port_forwards {
+        let mut parsed_fwds = Vec::with_capacity(specs.len());
+        for spec in specs {
+            parsed_fwds.push(PortForward::parse(&spec).map_err(PyValueError::new_err)?);
+        }
+        cfg.port_forwards = parsed_fwds;
+    }
+    if let Some(v) = vmi_tls {
+        cfg.vmi_tls = v;
+    }
+    if let Some(path) = tls_keylog {
+        cfg.tls_keylog_file = Some(open_keylog_file(&path)?);
+        cfg.vmi_tls = true;
+    }
+    if let Some(v) = mitm_tls {
+        cfg.mitm_tls = v;
+    }
+    if let Some(v) = mitm_insecure_upstream {
+        cfg.mitm_insecure_upstream = v;
+    }
+    if let Some(v) = sinkhole {
+        cfg.sinkhole = v;
+    }
+
+    match net {
+        Some(false) => {
+            cfg.enabled = false;
+        }
+        Some(true) => {
+            cfg.enabled = true;
+            if !explicit_empty_allow_hosts {
+                cfg.deny_all_egress = false;
+            }
+        }
+        None => {
+            if explicit_egress_override || explicit_empty_allow_hosts {
+                cfg.enabled = true;
+            } else if !cfg.port_forwards.is_empty() && !cfg.enabled {
+                cfg.enabled = true;
+                cfg.deny_all_egress = true;
+            }
+        }
+    }
+
+    Ok(Some(cfg))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn patch_monitor_config(
+    base: &MonitorConfig,
+    audit: Option<bool>,
+    audit_file: Option<String>,
+    on_audit: Option<Py<PyAny>>,
+    ask_net: Option<bool>,
+    ask_fs_write: Option<bool>,
+    ask_sensitive_read: Option<bool>,
+    freeze_on_ask: Option<bool>,
+    on_approval: Option<Py<PyAny>>,
+) -> PyResult<Option<MonitorConfig>> {
+    let any_monitor_override = audit.is_some()
+        || audit_file.is_some()
+        || on_audit.is_some()
+        || ask_net.is_some()
+        || ask_fs_write.is_some()
+        || ask_sensitive_read.is_some()
+        || freeze_on_ask.is_some()
+        || on_approval.is_some();
+    if !any_monitor_override {
+        return Ok(None);
+    }
+
+    let mut cfg = base.clone();
+    if let Some(v) = audit {
+        cfg.audit_enabled = v;
+    }
+    if let Some(path) = audit_file {
+        cfg.audit_file = Some(open_audit_file(&PathBuf::from(path)).map_err(to_py_err)?);
+    }
+    if let Some(cb) = on_audit {
+        cfg.audit_callback = Some(make_audit_callback(cb));
+    }
+    if let Some(v) = ask_net {
+        cfg.ask_net = v;
+    }
+    if let Some(v) = ask_fs_write {
+        cfg.ask_fs_write = v;
+    }
+    if let Some(v) = ask_sensitive_read {
+        cfg.ask_sensitive_read = v;
+    }
+    if let Some(v) = freeze_on_ask {
+        cfg.freeze_on_ask = v;
+    }
+    if let Some(cb) = on_approval {
+        cfg.approval_callback = Some(make_approval_callback(cb));
+    }
+    if audit.is_none() {
+        cfg.audit_enabled = cfg.audit_enabled
+            || cfg.audit_file.is_some()
+            || cfg.audit_callback.is_some()
+            || cfg.ask_net
+            || cfg.ask_fs_write
+            || cfg.ask_sensitive_read;
+    }
+    Ok(Some(cfg))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -427,25 +601,25 @@ impl PyVmSnapshot {
     }
 
     /// Boot an independent branch VM from this snapshot, optionally overriding network
-    /// or monitoring/approval policies.
+    /// or monitoring/approval policies while preserving inherited parent settings.
     #[pyo3(signature = (
         *,
         net=None,
-        allow_lan=false,
+        allow_lan=None,
         allow_hosts=None,
         port_forwards=None,
-        vmi_tls=false,
+        vmi_tls=None,
         tls_keylog=None,
-        mitm_tls=false,
-        mitm_insecure_upstream=false,
-        sinkhole=false,
-        audit=false,
+        mitm_tls=None,
+        mitm_insecure_upstream=None,
+        sinkhole=None,
+        audit=None,
         audit_file=None,
         on_audit=None,
-        ask_net=false,
-        ask_fs_write=false,
-        ask_sensitive_read=false,
-        freeze_on_ask=false,
+        ask_net=None,
+        ask_fs_write=None,
+        ask_sensitive_read=None,
+        freeze_on_ask=None,
         on_approval=None,
         time_warp=None,
     ))]
@@ -454,71 +628,48 @@ impl PyVmSnapshot {
         &self,
         py: Python<'_>,
         net: Option<bool>,
-        allow_lan: bool,
+        allow_lan: Option<bool>,
         allow_hosts: Option<Vec<String>>,
         port_forwards: Option<Vec<String>>,
-        vmi_tls: bool,
+        vmi_tls: Option<bool>,
         tls_keylog: Option<String>,
-        mitm_tls: bool,
-        mitm_insecure_upstream: bool,
-        sinkhole: bool,
-        audit: bool,
+        mitm_tls: Option<bool>,
+        mitm_insecure_upstream: Option<bool>,
+        sinkhole: Option<bool>,
+        audit: Option<bool>,
         audit_file: Option<String>,
         on_audit: Option<Py<PyAny>>,
-        ask_net: bool,
-        ask_fs_write: bool,
-        ask_sensitive_read: bool,
-        freeze_on_ask: bool,
+        ask_net: Option<bool>,
+        ask_fs_write: Option<bool>,
+        ask_sensitive_read: Option<bool>,
+        freeze_on_ask: Option<bool>,
         on_approval: Option<Py<PyAny>>,
         time_warp: Option<bool>,
     ) -> PyResult<PyVm> {
-        let net_override = if net.is_some()
-            || allow_lan
-            || allow_hosts.is_some()
-            || port_forwards.is_some()
-            || vmi_tls
-            || tls_keylog.is_some()
-            || mitm_tls
-            || mitm_insecure_upstream
-            || sinkhole
-        {
-            Some(build_net_config(
-                net.unwrap_or(false),
-                allow_lan,
-                allow_hosts,
-                port_forwards,
-                vmi_tls,
-                tls_keylog,
-                mitm_tls,
-                mitm_insecure_upstream,
-                sinkhole,
-            )?)
-        } else {
-            None
-        };
-
-        let monitor_override = if audit
-            || audit_file.is_some()
-            || on_audit.is_some()
-            || ask_net
-            || ask_fs_write
-            || ask_sensitive_read
-            || freeze_on_ask
-            || on_approval.is_some()
-        {
-            Some(build_monitor_config(
-                audit,
-                audit_file,
-                on_audit,
-                ask_net,
-                ask_fs_write,
-                ask_sensitive_read,
-                freeze_on_ask,
-                on_approval,
-            )?)
-        } else {
-            None
-        };
+        let net_override = patch_net_config(
+            self.inner.base_net_config(),
+            net,
+            allow_lan,
+            allow_hosts,
+            port_forwards,
+            vmi_tls,
+            tls_keylog,
+            mitm_tls,
+            mitm_insecure_upstream,
+            sinkhole,
+            ask_net,
+        )?;
+        let monitor_override = patch_monitor_config(
+            self.inner.base_monitor_config(),
+            audit,
+            audit_file,
+            on_audit,
+            ask_net,
+            ask_fs_write,
+            ask_sensitive_read,
+            freeze_on_ask,
+            on_approval,
+        )?;
 
         let snap = match time_warp {
             Some(tw) => self.inner.with_time_warp(tw),
@@ -537,21 +688,21 @@ impl PyVmSnapshot {
         size=2,
         *,
         net=None,
-        allow_lan=false,
+        allow_lan=None,
         allow_hosts=None,
         port_forwards=None,
-        vmi_tls=false,
+        vmi_tls=None,
         tls_keylog=None,
-        mitm_tls=false,
-        mitm_insecure_upstream=false,
-        sinkhole=false,
-        audit=false,
+        mitm_tls=None,
+        mitm_insecure_upstream=None,
+        sinkhole=None,
+        audit=None,
         audit_file=None,
         on_audit=None,
-        ask_net=false,
-        ask_fs_write=false,
-        ask_sensitive_read=false,
-        freeze_on_ask=false,
+        ask_net=None,
+        ask_fs_write=None,
+        ask_sensitive_read=None,
+        freeze_on_ask=None,
         on_approval=None,
         time_warp=None,
     ))]
@@ -561,71 +712,48 @@ impl PyVmSnapshot {
         py: Python<'_>,
         size: usize,
         net: Option<bool>,
-        allow_lan: bool,
+        allow_lan: Option<bool>,
         allow_hosts: Option<Vec<String>>,
         port_forwards: Option<Vec<String>>,
-        vmi_tls: bool,
+        vmi_tls: Option<bool>,
         tls_keylog: Option<String>,
-        mitm_tls: bool,
-        mitm_insecure_upstream: bool,
-        sinkhole: bool,
-        audit: bool,
+        mitm_tls: Option<bool>,
+        mitm_insecure_upstream: Option<bool>,
+        sinkhole: Option<bool>,
+        audit: Option<bool>,
         audit_file: Option<String>,
         on_audit: Option<Py<PyAny>>,
-        ask_net: bool,
-        ask_fs_write: bool,
-        ask_sensitive_read: bool,
-        freeze_on_ask: bool,
+        ask_net: Option<bool>,
+        ask_fs_write: Option<bool>,
+        ask_sensitive_read: Option<bool>,
+        freeze_on_ask: Option<bool>,
         on_approval: Option<Py<PyAny>>,
         time_warp: Option<bool>,
     ) -> PyResult<PyVmPool> {
-        let net_override = if net.is_some()
-            || allow_lan
-            || allow_hosts.is_some()
-            || port_forwards.is_some()
-            || vmi_tls
-            || tls_keylog.is_some()
-            || mitm_tls
-            || mitm_insecure_upstream
-            || sinkhole
-        {
-            Some(build_net_config(
-                net.unwrap_or(false),
-                allow_lan,
-                allow_hosts,
-                port_forwards,
-                vmi_tls,
-                tls_keylog,
-                mitm_tls,
-                mitm_insecure_upstream,
-                sinkhole,
-            )?)
-        } else {
-            None
-        };
-
-        let monitor_override = if audit
-            || audit_file.is_some()
-            || on_audit.is_some()
-            || ask_net
-            || ask_fs_write
-            || ask_sensitive_read
-            || freeze_on_ask
-            || on_approval.is_some()
-        {
-            Some(build_monitor_config(
-                audit,
-                audit_file,
-                on_audit,
-                ask_net,
-                ask_fs_write,
-                ask_sensitive_read,
-                freeze_on_ask,
-                on_approval,
-            )?)
-        } else {
-            None
-        };
+        let net_override = patch_net_config(
+            self.inner.base_net_config(),
+            net,
+            allow_lan,
+            allow_hosts,
+            port_forwards,
+            vmi_tls,
+            tls_keylog,
+            mitm_tls,
+            mitm_insecure_upstream,
+            sinkhole,
+            ask_net,
+        )?;
+        let monitor_override = patch_monitor_config(
+            self.inner.base_monitor_config(),
+            audit,
+            audit_file,
+            on_audit,
+            ask_net,
+            ask_fs_write,
+            ask_sensitive_read,
+            freeze_on_ask,
+            on_approval,
+        )?;
 
         let snap = match time_warp {
             Some(tw) => self.inner.with_time_warp(tw),
@@ -644,6 +772,29 @@ impl PyVmSnapshot {
 #[pyclass(name = "VmPool")]
 pub struct PyVmPool {
     inner: Mutex<Option<RsVmPool>>,
+}
+
+impl Drop for PyVmPool {
+    fn drop(&mut self) {
+        let pool = match self.inner.get_mut() {
+            Ok(slot) => slot.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        if let Some(pool) = pool {
+            let mut slot = Some(pool);
+            let detached = Python::try_attach(|py| {
+                if let Some(p) = slot.take() {
+                    py.detach(move || p.shutdown());
+                }
+            })
+            .is_some();
+            if !detached && let Some(p) = slot.take() {
+                let _ = std::thread::Builder::new()
+                    .name("unkernel-py-pool-drop".into())
+                    .spawn(move || p.shutdown());
+            }
+        }
+    }
 }
 
 #[pymethods]
@@ -724,6 +875,29 @@ impl PyVmPool {
 #[pyclass(name = "Vm")]
 pub struct PyVm {
     inner: Mutex<Option<Arc<RsVm>>>,
+}
+
+impl Drop for PyVm {
+    fn drop(&mut self) {
+        let vm = match self.inner.get_mut() {
+            Ok(slot) => slot.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        if let Some(vm) = vm {
+            let mut slot = Some(vm);
+            let detached = Python::try_attach(|py| {
+                if let Some(v) = slot.take() {
+                    py.detach(move || v.shutdown());
+                }
+            })
+            .is_some();
+            if !detached && let Some(v) = slot.take() {
+                let _ = std::thread::Builder::new()
+                    .name("unkernel-py-vm-drop".into())
+                    .spawn(move || v.shutdown());
+            }
+        }
+    }
 }
 
 impl PyVm {
@@ -848,6 +1022,7 @@ impl PyVm {
             mitm_tls,
             mitm_insecure_upstream,
             sinkhole,
+            ask_net,
         )?;
         let monitor_cfg = build_monitor_config(
             audit,
@@ -1014,7 +1189,7 @@ impl PyVm {
             })
         })?;
         Ok(PyVsockStream {
-            inner: Mutex::new(Some(stream)),
+            inner: Mutex::new(Some(Arc::new(stream))),
         })
     }
 
@@ -1028,7 +1203,7 @@ impl PyVm {
             })
         })?;
         Ok(PyVsockStream {
-            inner: Mutex::new(Some(stream)),
+            inner: Mutex::new(Some(Arc::new(stream))),
         })
     }
 
@@ -1073,8 +1248,8 @@ impl PyVm {
     }
 
     /// Discard all staged `:cow` changes on a workspace.
-    fn discard_workspace(&self, guest_path: &str) -> PyResult<()> {
-        self.with_vm(|vm| vm.discard_workspace(guest_path).map_err(to_py_err))
+    fn discard_workspace(&self, py: Python<'_>, guest_path: String) -> PyResult<()> {
+        py.detach(|| self.with_vm(|vm| vm.discard_workspace(&guest_path).map_err(to_py_err)))
     }
 
     /// Return all active guest Linux processes tracked via Level-3 SharedMemory VMI.
@@ -1236,6 +1411,7 @@ fn run_mcp_stdio(
         mitm_tls,
         mitm_insecure_upstream,
         false,
+        false,
     )?;
     let distro = match distro {
         None | Some("none") | Some("") => None,
@@ -1349,7 +1525,18 @@ impl PyRamSnapshot {
 /// Bidirectional host↔guest `vsock` (or network-less `kwtty` TCP) byte stream.
 #[pyclass(name = "VsockStream")]
 pub struct PyVsockStream {
-    inner: Mutex<Option<RsVsockStream>>,
+    inner: Mutex<Option<Arc<RsVsockStream>>>,
+}
+
+impl PyVsockStream {
+    fn stream(&self) -> PyResult<Arc<RsVsockStream>> {
+        self.inner
+            .lock()
+            .unwrap()
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| PyRuntimeError::new_err("VsockStream is closed"))
+    }
 }
 
 #[pymethods]
@@ -1361,14 +1548,12 @@ impl PyVsockStream {
         max_bytes: usize,
         timeout_ms: Option<u64>,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        let dl = timeout_ms.map(|ms| std::time::Instant::now() + Duration::from_millis(ms));
-        let data = py.detach(|| {
-            let guard = self.inner.lock().unwrap();
-            let s = guard
-                .as_ref()
-                .ok_or_else(|| PyRuntimeError::new_err("VsockStream is closed"))?;
-            let mut buf = vec![0u8; max_bytes.max(1)];
-            let n = s.read_deadline(&mut buf, dl).map_err(to_py_err)?;
+        let dl = deadline_from_ms(timeout_ms)?;
+        let cap = max_bytes.clamp(1, MAX_VSOCK_READ_BYTES);
+        let stream = self.stream()?;
+        let data = py.detach(move || {
+            let mut buf = vec![0u8; cap];
+            let n = stream.read_deadline(&mut buf, dl).map_err(to_py_err)?;
             buf.truncate(n);
             Ok::<Vec<u8>, PyErr>(buf)
         })?;
@@ -1377,28 +1562,25 @@ impl PyVsockStream {
 
     #[pyo3(signature = (data, *, timeout_ms=None))]
     fn write(&self, py: Python<'_>, data: &[u8], timeout_ms: Option<u64>) -> PyResult<usize> {
-        let dl = timeout_ms.map(|ms| std::time::Instant::now() + Duration::from_millis(ms));
+        let dl = deadline_from_ms(timeout_ms)?;
+        let stream = self.stream()?;
         let owned = data.to_vec();
         let len = owned.len();
-        py.detach(|| {
-            let guard = self.inner.lock().unwrap();
-            let s = guard
-                .as_ref()
-                .ok_or_else(|| PyRuntimeError::new_err("VsockStream is closed"))?;
-            s.write_all_deadline(&owned, dl).map_err(to_py_err)
-        })?;
+        py.detach(move || stream.write_all_deadline(&owned, dl).map_err(to_py_err))?;
         Ok(len)
     }
 
     fn shutdown_write(&self) {
-        if let Some(s) = self.inner.lock().unwrap().as_ref() {
+        let stream = self.inner.lock().unwrap().as_ref().cloned();
+        if let Some(s) = stream {
             s.shutdown_write();
         }
     }
 
-    fn close(&self) {
-        if let Some(s) = self.inner.lock().unwrap().take() {
-            s.close();
+    fn close(&self, py: Python<'_>) {
+        let stream = self.inner.lock().unwrap().take();
+        if let Some(s) = stream {
+            py.detach(move || s.close());
         }
     }
 
@@ -1409,11 +1591,12 @@ impl PyVsockStream {
     #[pyo3(signature = (_exc_type=None, _exc_val=None, _exc_tb=None))]
     fn __exit__(
         &self,
+        py: Python<'_>,
         _exc_type: Option<&Bound<'_, PyAny>>,
         _exc_val: Option<&Bound<'_, PyAny>>,
         _exc_tb: Option<&Bound<'_, PyAny>>,
     ) {
-        self.close();
+        self.close(py);
     }
 }
 

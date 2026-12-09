@@ -73,7 +73,7 @@ pub(super) fn user_key() -> io::Result<hmac::Key> {
     }
     // Serialize first-time creation across processes. On contention the caller
     // can compile in memory and leave the existing credential untouched.
-    let name = w!("Global\\unkernel-rs-native-cache-key-v1");
+    let name = w!("Local\\unkernel-rs-native-cache-key-v1");
     // SAFETY: the name is NUL terminated. This function owns the returned handle.
     let mutex = unsafe { CreateMutexW(ptr::null(), 0, name) };
     if mutex.is_null() {

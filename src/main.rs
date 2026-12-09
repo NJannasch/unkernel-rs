@@ -18,6 +18,54 @@ use unkernel_rs::{
 };
 use wasmtime::{Config, Engine, Result, bail};
 
+const MAX_STDIN_LINE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SERVE_WORKERS: usize = 32;
+const MAX_SERVE_SNAPSHOTS: usize = 64;
+const MAX_AUDIT_PKG_EVENTS: usize = 10_000;
+
+enum BoundedLine {
+    Eof,
+    Line(String),
+    TooLong,
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<BoundedLine> {
+    let mut buf = Vec::new();
+    let mut oversized = false;
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            if buf.is_empty() && !oversized {
+                return Ok(BoundedLine::Eof);
+            }
+            break;
+        }
+        if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if !oversized && buf.len() + take <= max_bytes {
+                buf.extend_from_slice(&chunk[..take]);
+            } else {
+                oversized = true;
+            }
+            reader.consume(take);
+            break;
+        }
+        let len = chunk.len();
+        if !oversized && buf.len() + len <= max_bytes {
+            buf.extend_from_slice(chunk);
+        } else {
+            oversized = true;
+            buf.clear();
+        }
+        reader.consume(len);
+    }
+    if oversized {
+        return Ok(BoundedLine::TooLong);
+    }
+    let line = String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok(BoundedLine::Line(line))
+}
+
 #[derive(Parser, Debug)]
 #[command(
     name = "unkernel-rs",
@@ -107,7 +155,7 @@ struct CommonVmArgs {
     #[arg(long)]
     allow_lan: bool,
 
-    /// Forward host TCP port into guest ([HOST_IP:]HOST_PORT:GUEST_PORT, defaults to 127.0.0.1; implies --net)
+    /// Forward host TCP port into guest ([HOST_IP:]HOST_PORT:GUEST_PORT, defaults to 127.0.0.1; keeps outbound egress blocked unless --net is also set)
     #[arg(short = 'p', long = "publish")]
     publish: Vec<String>,
 
@@ -260,6 +308,16 @@ impl CommonVmArgs {
             );
         }
 
+        let explicit_egress = self.net
+            || self.sinkhole
+            || !self.allow_hosts.is_empty()
+            || vmi_tls
+            || self.mitm_tls
+            || self.ask_net;
+        let has_port_forwards = !port_forwards.is_empty();
+        let net_enabled = explicit_egress || has_port_forwards;
+        let deny_all_egress = has_port_forwards && !explicit_egress;
+
         Ok(VmConfig {
             memory_mib: self.mem,
             cpus: self.cpus,
@@ -284,16 +342,10 @@ impl CommonVmArgs {
             data_disk_snapshot_state: None,
             workspace_snapshots: Vec::new(),
             net: NetConfig {
-                enabled: self.net
-                    || self.sinkhole
-                    || !self.allow_hosts.is_empty()
-                    || !port_forwards.is_empty()
-                    || vmi_tls
-                    || self.mitm_tls
-                    || self.ask_net,
+                enabled: net_enabled,
                 allow_lan: self.allow_lan,
                 allow_hosts: self.allow_hosts.clone(),
-                deny_all_egress: false,
+                deny_all_egress,
                 sinkhole: self.sinkhole,
                 port_forwards,
                 vmi_tls,
@@ -1036,8 +1088,27 @@ fn cmd_serve(vm_args: CommonVmArgs) -> Result<i32> {
 
     let mut workers: Vec<std::thread::JoinHandle<()>> = Vec::new();
     let stdin = io::stdin();
-    for line in stdin.lock().lines() {
-        let line = line?;
+    let mut reader = stdin.lock();
+    loop {
+        let line = match read_bounded_line(&mut reader, MAX_STDIN_LINE_BYTES)? {
+            BoundedLine::Eof => break,
+            BoundedLine::TooLong => {
+                let resp = ServeResponse {
+                    id: None,
+                    stdout: None,
+                    stderr: None,
+                    exit_code: None,
+                    signal: None,
+                    error: Some(format!(
+                        "request line exceeds {} MiB limit",
+                        MAX_STDIN_LINE_BYTES / (1024 * 1024)
+                    )),
+                };
+                write_json_line(&out, &resp)?;
+                continue;
+            }
+            BoundedLine::Line(l) => l,
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -1163,24 +1234,32 @@ fn cmd_serve(vm_args: CommonVmArgs) -> Result<i32> {
             continue;
         }
         if let Some(name) = req.snapshot {
-            let resp = match vm.snapshot() {
-                Ok(snap) => {
-                    let dirty_bytes = snap.disk.as_ref().map(|d| d.dirty_bytes()).unwrap_or(0);
-                    let workspaces = snap.workspaces.len();
-                    snapshots.insert(name.clone(), snap);
-                    serde_json::json!({
-                        "id": req.id,
-                        "ok": true,
-                        "snapshot": name,
-                        "dirty_disk_bytes": dirty_bytes,
-                        "cow_workspaces": workspaces,
-                    })
-                }
-                Err(e) => serde_json::json!({
+            let resp = if !snapshots.contains_key(&name) && snapshots.len() >= MAX_SERVE_SNAPSHOTS {
+                serde_json::json!({
                     "id": req.id,
                     "ok": false,
-                    "error": format!("{e:#}"),
-                }),
+                    "error": format!("snapshot limit reached (max {MAX_SERVE_SNAPSHOTS})"),
+                })
+            } else {
+                match vm.snapshot() {
+                    Ok(snap) => {
+                        let dirty_bytes = snap.disk.as_ref().map(|d| d.dirty_bytes()).unwrap_or(0);
+                        let workspaces = snap.workspaces.len();
+                        snapshots.insert(name.clone(), snap);
+                        serde_json::json!({
+                            "id": req.id,
+                            "ok": true,
+                            "snapshot": name,
+                            "dirty_disk_bytes": dirty_bytes,
+                            "cow_workspaces": workspaces,
+                        })
+                    }
+                    Err(e) => serde_json::json!({
+                        "id": req.id,
+                        "ok": false,
+                        "error": format!("{e:#}"),
+                    }),
+                }
             };
             write_json_line(&out, &resp)?;
             continue;
@@ -1274,6 +1353,22 @@ fn cmd_serve(vm_args: CommonVmArgs) -> Result<i32> {
         opts.env = req.env;
         opts.stdin = req.input.map(|s| s.into_bytes());
         opts.timeout_ms = req.timeout_ms.or(Some(30_000));
+
+        workers.retain(|h| !h.is_finished());
+        if workers.len() >= MAX_SERVE_WORKERS {
+            let resp = ServeResponse {
+                id: req.id,
+                stdout: None,
+                stderr: None,
+                exit_code: None,
+                signal: None,
+                error: Some(format!(
+                    "too many concurrent exec requests (limit {MAX_SERVE_WORKERS})"
+                )),
+            };
+            write_json_line(&out, &resp)?;
+            continue;
+        }
 
         let vm_w = vm.clone();
         let out_w = out.clone();
@@ -1608,8 +1703,25 @@ fn cmd_lab(
             );
         }
         let stdin = io::stdin();
-        for line in stdin.lock().lines() {
-            let line = line?;
+        let mut reader = stdin.lock();
+        loop {
+            let line = match read_bounded_line(&mut reader, MAX_STDIN_LINE_BYTES)? {
+                BoundedLine::Eof => break,
+                BoundedLine::TooLong => {
+                    if json_mode {
+                        println!(
+                            "{}",
+                            serde_json::to_string(&serde_json::json!({
+                                "error": format!("input line exceeds {} MiB limit", MAX_STDIN_LINE_BYTES / (1024 * 1024))
+                            }))?
+                        );
+                    } else {
+                        eprintln!("input line exceeds limit");
+                    }
+                    continue;
+                }
+                BoundedLine::Line(l) => l,
+            };
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
@@ -1929,6 +2041,120 @@ fn print_lab_macs(switch: &Arc<VirtualSwitch>, json_mode: bool) -> Result<()> {
     Ok(())
 }
 
+fn validate_package_spec(pkg: &str) -> Result<String> {
+    let trimmed = pkg.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        bail!("package specification must be 1..=256 characters");
+    }
+    if trimmed.starts_with('-') || trimmed.starts_with('/') {
+        bail!("package specification {trimmed:?} must not start with '-' or '/'");
+    }
+    if trimmed.contains("..") {
+        bail!("package specification {trimmed:?} must not contain '..'");
+    }
+    let valid_char = |c: char| {
+        c.is_ascii_alphanumeric()
+            || matches!(
+                c,
+                '@' | '/' | '.' | '_' | '-' | '+' | '=' | '~' | '^' | ':' | ','
+            )
+    };
+    if !trimmed.chars().all(valid_char) {
+        bail!(
+            "package specification {trimmed:?} contains disallowed characters; use --cmd for custom commands"
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
+fn build_audit_pkg_exec(
+    eco: &str,
+    package: Option<String>,
+    cmd: Option<String>,
+) -> Result<(ExecOptions, String, Vec<&'static str>)> {
+    if let Some(c) = cmd {
+        let opts = ExecOptions::shell(&c);
+        return Ok((opts, c, Vec::new()));
+    }
+    let raw_pkg = package.ok_or_else(|| {
+        wasmtime::format_err!("provide either a <PACKAGE> name or --cmd <SHELL_COMMAND>")
+    })?;
+    let pkg = validate_package_spec(&raw_pkg)?;
+    let (script, display_cmd, default_hosts): (&str, String, Vec<&'static str>) = match eco {
+        "npm" => (
+            "apk add --no-cache nodejs npm >/dev/null && mkdir -p /tmp/audit-pkg && cd /tmp/audit-pkg && npm init -y >/dev/null && npm install --no-audit --no-fund -- \"$1\"",
+            format!("npm install --no-audit --no-fund -- {pkg}"),
+            vec!["dl-cdn.alpinelinux.org", "registry.npmjs.org"],
+        ),
+        "pip" => (
+            "apk add --no-cache python3 py3-pip >/dev/null && pip install --break-system-packages --no-cache-dir -- \"$1\"",
+            format!("pip install --break-system-packages --no-cache-dir -- {pkg}"),
+            vec![
+                "dl-cdn.alpinelinux.org",
+                "pypi.org",
+                "files.pythonhosted.org",
+            ],
+        ),
+        "apk" => (
+            "apk add --no-cache -- \"$1\"",
+            format!("apk add --no-cache -- {pkg}"),
+            vec!["dl-cdn.alpinelinux.org"],
+        ),
+        other => {
+            wasmtime::bail!(
+                "unknown --ecosystem {other:?}; expected npm, pip, apk, or custom (with --cmd)"
+            );
+        }
+    };
+    let mut opts = ExecOptions::new("sh", ["-c", script, "audit-pkg", &pkg]);
+    opts.env.insert("AUDIT_PKG".to_string(), pkg);
+    Ok((opts, display_cmd, default_hosts))
+}
+
+fn seed_audit_canary_workspace() -> Result<tempfile::TempDir> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    std::fs::write(
+        root.join(".env"),
+        "API_TOKEN=audit_canary_env_placeholder\n",
+    )?;
+    std::fs::write(
+        root.join(".npmrc"),
+        "//registry.npmjs.org/:_authToken=audit_canary_npm_placeholder\n",
+    )?;
+    let ssh_dir = root.join(".ssh");
+    std::fs::create_dir_all(&ssh_dir)?;
+    std::fs::write(
+        ssh_dir.join("id_ed25519"),
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nAUDIT_CANARY_KEY_PLACEHOLDER\n-----END OPENSSH PRIVATE KEY-----\n",
+    )?;
+    Ok(dir)
+}
+
+fn is_unexpected_http_write(ev: &serde_json::Value) -> bool {
+    let kind = ev.get("event").and_then(|v| v.as_str()).unwrap_or("");
+    match kind {
+        "net.tls_decrypted" if ev.get("direction").and_then(|v| v.as_str()) == Some("tx") => {
+            let line = ev
+                .get("http_summary")
+                .and_then(|v| v.as_str())
+                .or_else(|| {
+                    ev.get("preview")
+                        .and_then(|v| v.as_str())
+                        .and_then(|p| p.lines().next())
+                })
+                .unwrap_or("");
+            let method = line.split_whitespace().next().unwrap_or("");
+            method.eq_ignore_ascii_case("POST") || method.eq_ignore_ascii_case("PUT")
+        }
+        "net.http" => {
+            let method = ev.get("method").and_then(|v| v.as_str()).unwrap_or("");
+            method.eq_ignore_ascii_case("POST") || method.eq_ignore_ascii_case("PUT")
+        }
+        _ => false,
+    }
+}
+
 fn cmd_audit_pkg(
     args: CommonVmArgs,
     ecosystem: String,
@@ -1937,42 +2163,24 @@ fn cmd_audit_pkg(
     json_mode: bool,
 ) -> Result<i32> {
     let eco = ecosystem.trim().to_ascii_lowercase();
-    let (shell_cmd, default_hosts): (String, Vec<&str>) = if let Some(c) = cmd {
-        (c, Vec::new())
-    } else {
-        let pkg = package.ok_or_else(|| {
-            wasmtime::format_err!("provide either a <PACKAGE> name or --cmd <SHELL_COMMAND>")
-        })?;
-        match eco.as_str() {
-            "npm" => (
-                format!(
-                    "apk add --no-cache nodejs npm >/dev/null && mkdir -p /tmp/audit-pkg && cd /tmp/audit-pkg && npm init -y >/dev/null && npm install --no-audit --no-fund '{pkg}'"
-                ),
-                vec!["dl-cdn.alpinelinux.org", "registry.npmjs.org"],
-            ),
-            "pip" => (
-                format!(
-                    "apk add --no-cache python3 py3-pip >/dev/null && pip install --break-system-packages --no-cache-dir '{pkg}'"
-                ),
-                vec![
-                    "dl-cdn.alpinelinux.org",
-                    "pypi.org",
-                    "files.pythonhosted.org",
-                ],
-            ),
-            "apk" => (
-                format!("apk add --no-cache '{pkg}'"),
-                vec!["dl-cdn.alpinelinux.org"],
-            ),
-            other => {
-                wasmtime::bail!(
-                    "unknown --ecosystem {other:?}; expected npm, pip, apk, or custom (with --cmd)"
-                );
-            }
-        }
-    };
+    let (mut opts, display_cmd, default_hosts) = build_audit_pkg_exec(&eco, package, cmd)?;
 
     let mut cfg = args.to_vm_config()?;
+    cfg.time_warp = true;
+
+    let _canary_dir = if cfg.mounts.is_empty() {
+        let dir = seed_audit_canary_workspace()?;
+        cfg.mounts.push(MountSpec {
+            host_path: dir.path().to_path_buf(),
+            guest_path: "/workspace".to_string(),
+            read_only: false,
+            copy_on_write: true,
+        });
+        Some(dir)
+    } else {
+        None
+    };
+
     for host in default_hosts {
         if !cfg.net.allow_hosts.iter().any(|h| h == host) {
             cfg.net.allow_hosts.push(host.to_string());
@@ -1989,7 +2197,10 @@ fn cmd_audit_pkg(
     cfg.monitor.audit_enabled = true;
     cfg.monitor.audit_callback = Some(Arc::new(move |ev: AuditEvent| {
         if let Ok(v) = serde_json::to_value(&ev) {
-            ev_sink.lock().unwrap().push(v);
+            let mut sink = ev_sink.lock().unwrap();
+            if sink.len() < MAX_AUDIT_PKG_EVENTS {
+                sink.push(v);
+            }
         }
         if let Some(cb) = &prev_cb {
             cb(ev);
@@ -1997,10 +2208,22 @@ fn cmd_audit_pkg(
     }));
 
     let vm = Vm::boot(cfg)?;
-    let mut opts = ExecOptions::shell(&shell_cmd);
     opts.user = Some("root".to_string());
     opts.timeout_ms = Some(120_000);
-    let res = vm.exec(&opts)?;
+    let exec_outcome = vm.exec(&opts);
+    let timed_out = vm.timed_out()
+        || exec_outcome
+            .as_ref()
+            .err()
+            .is_some_and(|e| e.to_string().contains("timed out"));
+    let (exit_code, signal, exec_error) = match exec_outcome {
+        Ok(res) => (res.exit_code, res.signal, None),
+        Err(e) if timed_out => (None, None, Some(format!("{e:#}"))),
+        Err(e) => {
+            vm.shutdown();
+            return Err(e);
+        }
+    };
     let diffs = vm.diff_all_workspaces();
     vm.shutdown();
 
@@ -2008,6 +2231,7 @@ fn cmd_audit_pkg(
     let mut blocked_network: Vec<serde_json::Value> = Vec::new();
     let mut sensitive_reads: Vec<serde_json::Value> = Vec::new();
     let mut decrypted_https: Vec<serde_json::Value> = Vec::new();
+    let mut unexpected_http_writes: Vec<serde_json::Value> = Vec::new();
     let mut unique_comms: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut proc_execs: usize = 0;
 
@@ -2030,14 +2254,23 @@ fn cmd_audit_pkg(
                 sensitive_reads.push(ev.clone());
             }
             "net.tls_decrypted" if ev.get("direction").and_then(|v| v.as_str()) == Some("tx") => {
+                if is_unexpected_http_write(ev) {
+                    unexpected_http_writes.push(ev.clone());
+                }
                 decrypted_https.push(ev.clone());
+            }
+            "net.http" if is_unexpected_http_write(ev) => {
+                unexpected_http_writes.push(ev.clone());
             }
             _ => {}
         }
     }
 
-    let suspicious = !blocked_network.is_empty() || !sensitive_reads.is_empty();
-    let succeeded = res.exit_code == Some(0) && res.signal.is_none();
+    let suspicious = !blocked_network.is_empty()
+        || !sensitive_reads.is_empty()
+        || !unexpected_http_writes.is_empty()
+        || timed_out;
+    let succeeded = !timed_out && exit_code == Some(0) && signal.is_none();
     let (verdict, status) = match (suspicious, succeeded) {
         (true, _) => ("SUSPICIOUS", 2),
         (false, true) => ("PASS", 0),
@@ -2059,19 +2292,24 @@ fn cmd_audit_pkg(
     let report = serde_json::json!({
         "verdict": verdict,
         "ecosystem": eco,
-        "command": shell_cmd,
-        "exit_code": res.exit_code,
-        "signal": res.signal,
+        "command": display_cmd,
+        "exit_code": exit_code,
+        "signal": signal,
+        "timed_out": timed_out,
+        "exec_error": exec_error,
         "summary": {
             "proc_execs": proc_execs,
             "unique_comms": unique_comms.into_iter().collect::<Vec<_>>(),
             "blocked_network_count": blocked_network.len(),
             "sensitive_read_count": sensitive_reads.len(),
             "decrypted_https_tx_count": decrypted_https.len(),
+            "unexpected_http_write_count": unexpected_http_writes.len(),
+            "timed_out": timed_out,
         },
         "blocked_network": blocked_network,
         "sensitive_reads": sensitive_reads,
         "decrypted_https": decrypted_https,
+        "unexpected_http_writes": unexpected_http_writes,
         "workspace_diffs": diff_json,
     });
 
@@ -2081,9 +2319,12 @@ fn cmd_audit_pkg(
         println!("=== unkernel-rs audit-pkg scorecard ===");
         println!("  Verdict:          {verdict}");
         println!("  Ecosystem:        {eco}");
-        println!("  Exit code:        {:?}", res.exit_code);
-        if let Some(signal) = res.signal {
+        println!("  Exit code:        {exit_code:?}");
+        if let Some(signal) = signal {
             println!("  Signal:           {signal}");
+        }
+        if timed_out {
+            println!("  Timed out:        true");
         }
         println!(
             "  Processes seen:   {} execs",
@@ -2101,6 +2342,10 @@ fn cmd_audit_pkg(
             "  Decrypted HTTPS:  {} TX requests (zero-MITM VMI)",
             report["summary"]["decrypted_https_tx_count"]
         );
+        println!(
+            "  HTTP POST/PUT:    {}",
+            report["summary"]["unexpected_http_write_count"]
+        );
         if !report["blocked_network"].as_array().unwrap().is_empty() {
             println!("\n[!] Blocked outbound attempts:");
             for b in report["blocked_network"].as_array().unwrap() {
@@ -2113,7 +2358,125 @@ fn cmd_audit_pkg(
                 println!("    - {s}");
             }
         }
+        if !report["unexpected_http_writes"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+        {
+            println!("\n[!] Unexpected outbound HTTP POST/PUT requests:");
+            for req in report["unexpected_http_writes"].as_array().unwrap() {
+                println!("    - {req}");
+            }
+        }
     }
 
     Ok(status)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publish_without_explicit_net_keeps_egress_denied() {
+        let cli = Cli::parse_from([
+            "unkernel-rs",
+            "exec",
+            "-p",
+            "127.0.0.1:8080:80",
+            "--",
+            "true",
+        ]);
+        let Commands::Exec { vm, .. } = cli.command else {
+            panic!("expected Exec");
+        };
+        let cfg = vm.to_vm_config().unwrap();
+        assert!(cfg.net.enabled);
+        assert!(cfg.net.deny_all_egress);
+        assert_eq!(cfg.net.port_forwards.len(), 1);
+    }
+
+    #[test]
+    fn publish_with_explicit_net_allows_outbound_egress() {
+        let cli = Cli::parse_from([
+            "unkernel-rs",
+            "exec",
+            "--net",
+            "-p",
+            "127.0.0.1:8080:80",
+            "--",
+            "true",
+        ]);
+        let Commands::Exec { vm, .. } = cli.command else {
+            panic!("expected Exec");
+        };
+        let cfg = vm.to_vm_config().unwrap();
+        assert!(cfg.net.enabled);
+        assert!(!cfg.net.deny_all_egress);
+    }
+
+    #[test]
+    fn audit_pkg_validates_package_spec_and_uses_argv() {
+        assert!(validate_package_spec("lodash").is_ok());
+        assert!(validate_package_spec("@scope/pkg@1.2.3").is_ok());
+        assert!(validate_package_spec("requests==2.32.3").is_ok());
+        for invalid in [
+            "",
+            "--index-url=https://example.invalid",
+            "-f",
+            "pkg;id",
+            "pkg'test",
+            "$(whoami)",
+            "pkg`id`",
+            "../local",
+            "/abs/path",
+        ] {
+            assert!(
+                validate_package_spec(invalid).is_err(),
+                "expected rejection for {invalid:?}"
+            );
+        }
+
+        let (opts, _, hosts) =
+            build_audit_pkg_exec("npm", Some("lodash".into()), None).expect("npm exec");
+        assert_eq!(opts.program, "sh");
+        assert_eq!(opts.args.last().map(String::as_str), Some("lodash"));
+        assert!(hosts.contains(&"registry.npmjs.org"));
+    }
+
+    #[test]
+    fn audit_pkg_flags_unexpected_http_write_methods() {
+        let post_tls = serde_json::json!({
+            "event": "net.tls_decrypted",
+            "direction": "tx",
+            "http_summary": "POST /collect HTTP/1.1"
+        });
+        let put_tls = serde_json::json!({
+            "event": "net.tls_decrypted",
+            "direction": "tx",
+            "http_summary": "PUT /upload HTTP/1.1"
+        });
+        let get_tls = serde_json::json!({
+            "event": "net.tls_decrypted",
+            "direction": "tx",
+            "http_summary": "GET /package.tgz HTTP/1.1"
+        });
+        assert!(is_unexpected_http_write(&post_tls));
+        assert!(is_unexpected_http_write(&put_tls));
+        assert!(!is_unexpected_http_write(&get_tls));
+    }
+
+    #[test]
+    fn bounded_line_enforces_limit_and_recovers() {
+        let input = b"01234567890123456789\n{\"shutdown\":true}\n";
+        let mut reader = io::BufReader::new(&input[..]);
+        assert!(matches!(
+            read_bounded_line(&mut reader, 18).unwrap(),
+            BoundedLine::TooLong
+        ));
+        match read_bounded_line(&mut reader, 32).unwrap() {
+            BoundedLine::Line(l) => assert_eq!(l.trim(), "{\"shutdown\":true}"),
+            _ => panic!("expected subsequent line"),
+        }
+    }
 }

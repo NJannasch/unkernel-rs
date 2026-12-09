@@ -134,6 +134,25 @@ pub fn parse_image_ref(raw: &str) -> Result<ImageRef> {
     })
 }
 
+fn is_windows_reserved_stem(bytes: &[u8]) -> bool {
+    let stem = bytes.split(|&b| b == b'.').next().unwrap_or(bytes);
+    let trimmed = stem
+        .iter()
+        .rposition(|&b| b != b' ')
+        .map_or(&[][..], |end| &stem[..=end]);
+    if trimmed.eq_ignore_ascii_case(b"CON")
+        || trimmed.eq_ignore_ascii_case(b"PRN")
+        || trimmed.eq_ignore_ascii_case(b"AUX")
+        || trimmed.eq_ignore_ascii_case(b"NUL")
+    {
+        return true;
+    }
+    trimmed.len() == 4
+        && trimmed[3].is_ascii_digit()
+        && trimmed[3] != b'0'
+        && (trimmed[..3].eq_ignore_ascii_case(b"COM") || trimmed[..3].eq_ignore_ascii_case(b"LPT"))
+}
+
 /// Resolve directory links in the image's namespace, including absolute Linux
 /// targets. No host filesystem operation is given an unresolved parent link.
 fn layer_path(
@@ -159,10 +178,12 @@ fn layer_path(
                 }
                 Component::Prefix(_) => bail!("invalid Linux image path {}", path.display()),
                 Component::Normal(name) => {
+                    let bytes = name.as_encoded_bytes();
                     if cfg!(windows)
-                        && (name.as_encoded_bytes().contains(&b':')
-                            || name.as_encoded_bytes().ends_with(b".")
-                            || name.as_encoded_bytes().ends_with(b" "))
+                        && (bytes.contains(&b':')
+                            || bytes.ends_with(b".")
+                            || bytes.ends_with(b" ")
+                            || is_windows_reserved_stem(bytes))
                     {
                         bail!("invalid Windows backing filename {:?}", name);
                     }
@@ -832,6 +853,18 @@ mod tests {
         };
         assert!(unpack_layer_tar(&data[..], root.path(), None, &mut budget).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn windows_reserved_device_stems_are_detected() {
+        for name in [
+            "CON", "con", "prn.txt", "AUX.env", "nul", "COM1", "com9.log", "LPT1", "lpt9.bin",
+        ] {
+            assert!(is_windows_reserved_stem(name.as_bytes()), "{name}");
+        }
+        for name in ["console", "COM0", "LPT0", "COM10", "null", "normal.txt"] {
+            assert!(!is_windows_reserved_stem(name.as_bytes()), "{name}");
+        }
     }
 
     #[cfg(windows)]

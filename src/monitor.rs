@@ -372,6 +372,120 @@ pub struct Monitor {
 struct PolicyCache {
     allowed: HashSet<(ApprovalKind, String)>,
     denied: HashSet<(ApprovalKind, String)>,
+    in_flight: HashMap<(ApprovalKind, String), Arc<InFlightApproval>>,
+}
+
+struct InFlightApproval {
+    state: Mutex<InFlightState>,
+    cv: Condvar,
+}
+
+struct InFlightState {
+    done: bool,
+    decision: Option<ApprovalDecision>,
+}
+
+struct PauseGuard<'a> {
+    monitor: &'a Monitor,
+    active: bool,
+}
+
+impl<'a> PauseGuard<'a> {
+    fn enter(monitor: &'a Monitor, reason: String) -> Self {
+        if monitor.cfg.freeze_on_ask {
+            monitor.pause_vm(reason);
+            Self {
+                monitor,
+                active: true,
+            }
+        } else {
+            Self {
+                monitor,
+                active: false,
+            }
+        }
+    }
+
+    fn release(mut self) {
+        if self.active {
+            self.active = false;
+            self.monitor.resume_vm();
+        }
+    }
+}
+
+impl Drop for PauseGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            self.monitor.resume_vm();
+        }
+    }
+}
+
+struct InFlightGuard<'a> {
+    monitor: &'a Monitor,
+    key: Option<(ApprovalKind, String)>,
+    slot: Arc<InFlightApproval>,
+}
+
+impl<'a> InFlightGuard<'a> {
+    fn complete(mut self, decision: ApprovalDecision) {
+        let Some(key) = self.key.take() else {
+            return;
+        };
+        let mut rules = self.monitor.rules.lock().unwrap_or_else(|e| e.into_inner());
+        match decision {
+            ApprovalDecision::AllowAlways => {
+                rules.allowed.insert(key.clone());
+            }
+            ApprovalDecision::DenyAlways => {
+                rules.denied.insert(key.clone());
+            }
+            ApprovalDecision::AllowOnce | ApprovalDecision::DenyOnce => {}
+        }
+        rules.in_flight.remove(&key);
+        let mut st = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.done = true;
+        st.decision = Some(decision);
+        self.slot.cv.notify_all();
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            let mut rules = self.monitor.rules.lock().unwrap_or_else(|e| e.into_inner());
+            rules.in_flight.remove(&key);
+            let mut st = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.done = true;
+            st.decision = None;
+            self.slot.cv.notify_all();
+        }
+    }
+}
+
+struct PendingGuard<'a> {
+    monitor: &'a Monitor,
+    id: Option<u64>,
+}
+
+impl<'a> PendingGuard<'a> {
+    fn disarm(&mut self) {
+        self.id = None;
+    }
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.monitor
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
+        }
+    }
 }
 
 struct PendingApproval {
@@ -481,15 +595,55 @@ impl Monitor {
             return ApprovalDecision::DenyOnce;
         }
         let cache_key = (kind, remember_key.to_string());
-        {
-            let rules = self.rules.lock().unwrap();
-            if rules.allowed.contains(&cache_key) {
-                return ApprovalDecision::AllowAlways;
+        // Coalesce concurrent requests for the same `(kind, remember_key)` so identical
+        // multi-vCPU operations share one prompt/pause and immediately reuse `Always` decisions.
+        let slot = loop {
+            if self.closed.load(Ordering::SeqCst) {
+                return ApprovalDecision::DenyOnce;
             }
-            if rules.denied.contains(&cache_key) {
-                return ApprovalDecision::DenyAlways;
+            let existing = {
+                let mut rules = self.rules.lock().unwrap_or_else(|e| e.into_inner());
+                if rules.allowed.contains(&cache_key) {
+                    return ApprovalDecision::AllowAlways;
+                }
+                if rules.denied.contains(&cache_key) {
+                    return ApprovalDecision::DenyAlways;
+                }
+                if let Some(in_flight) = rules.in_flight.get(&cache_key) {
+                    Some(Arc::clone(in_flight))
+                } else {
+                    let slot = Arc::new(InFlightApproval {
+                        state: Mutex::new(InFlightState {
+                            done: false,
+                            decision: None,
+                        }),
+                        cv: Condvar::new(),
+                    });
+                    rules.in_flight.insert(cache_key.clone(), Arc::clone(&slot));
+                    break slot;
+                }
+            };
+            if let Some(in_flight) = existing {
+                let mut st = in_flight.state.lock().unwrap_or_else(|e| e.into_inner());
+                while !st.done && !self.closed.load(Ordering::SeqCst) {
+                    st = in_flight.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+                if self.closed.load(Ordering::SeqCst) {
+                    return ApprovalDecision::DenyOnce;
+                }
+                if let Some(d @ (ApprovalDecision::AllowAlways | ApprovalDecision::DenyAlways)) =
+                    st.decision
+                {
+                    return d;
+                }
             }
-        }
+        };
+
+        let in_flight_guard = InFlightGuard {
+            monitor: self,
+            key: Some(cache_key),
+            slot,
+        };
 
         let id = self.next_approval_id.fetch_add(1, Ordering::SeqCst);
         let proc_info = match kind {
@@ -504,11 +658,8 @@ impl Monitor {
             proc: proc_info.clone(),
         };
 
-        // Every request takes a pause reference, including while another request
-        // or the host already holds one. Only the first emits a pause event.
-        if self.cfg.freeze_on_ask {
-            self.pause_vm(format!("approval #{id}: {target}"));
-        }
+        // RAII pause guard guarantees a panicking callback cannot leave the VM frozen.
+        let pause_guard = PauseGuard::enter(self, format!("approval #{id}: {target}"));
 
         let announce = || {
             self.emit(AuditEvent::ApprovalRequired {
@@ -527,30 +678,25 @@ impl Monitor {
         } else {
             let (tx, rx) = mpsc::sync_channel(1);
             {
-                let mut map = self.pending.lock().unwrap();
+                let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
                 if self.closed.load(Ordering::SeqCst) {
                     drop(map);
-                    if self.cfg.freeze_on_ask {
-                        self.resume_vm();
-                    }
                     return ApprovalDecision::DenyOnce;
                 }
                 map.insert(id, PendingApproval { req, tx });
             }
+            let mut pending_guard = PendingGuard {
+                monitor: self,
+                id: Some(id),
+            };
             // A controller may answer synchronously from its audit callback.
             announce();
-            rx.recv().unwrap_or(ApprovalDecision::DenyOnce)
+            let d = rx.recv().unwrap_or(ApprovalDecision::DenyOnce);
+            pending_guard.disarm();
+            d
         };
 
-        match decision {
-            ApprovalDecision::AllowAlways => {
-                self.rules.lock().unwrap().allowed.insert(cache_key);
-            }
-            ApprovalDecision::DenyAlways => {
-                self.rules.lock().unwrap().denied.insert(cache_key);
-            }
-            ApprovalDecision::AllowOnce | ApprovalDecision::DenyOnce => {}
-        }
+        in_flight_guard.complete(decision);
 
         self.emit(AuditEvent::ApprovalResolved {
             ts_ms: now_unix_ms(),
@@ -560,9 +706,7 @@ impl Monitor {
             decision,
         });
 
-        if self.cfg.freeze_on_ask {
-            self.resume_vm();
-        }
+        pause_guard.release();
         decision
     }
 
@@ -594,12 +738,25 @@ impl Monitor {
         let drained: Vec<PendingApproval> = self
             .pending
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .drain()
             .map(|(_, p)| p)
             .collect();
         for p in drained {
             let _ = p.tx.send(ApprovalDecision::DenyOnce);
+        }
+        let in_flight: Vec<Arc<InFlightApproval>> = self
+            .rules
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .in_flight
+            .drain()
+            .map(|(_, slot)| slot)
+            .collect();
+        for slot in in_flight {
+            let mut st = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.done = true;
+            slot.cv.notify_all();
         }
         self.pause.abort();
     }
@@ -674,47 +831,70 @@ pub fn terminal_approval_callback() -> ApprovalCallback {
 }
 
 /// Heuristic detector for credential/secret paths commonly targeted by supply-chain malware
-/// (e.g. Shai-Hulud scanning for `.env`, `.npmrc`, AWS/GitHub/SSH keys, kubeconfigs).
+/// (e.g. `.env`, `.npmrc`, AWS/GitHub/SSH/Kube/Docker/Terraform/PG credentials and keystores).
 pub fn is_sensitive_path(path: &str) -> bool {
     let lower = path.replace('\\', "/").to_ascii_lowercase();
-    let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+    let components: Vec<&str> = lower.split('/').filter(|c| !c.is_empty()).collect();
 
-    if file_name == ".env"
-        || file_name.starts_with(".env.")
-        || file_name == ".npmrc"
-        || file_name == ".netrc"
-        || file_name == ".pypirc"
-        || file_name == ".git-credentials"
-        || file_name == "credentials"
-        || file_name == "credentials.json"
-        || file_name == "id_rsa"
-        || file_name == "id_ed25519"
-        || file_name == "id_ecdsa"
-        || file_name == "id_dsa"
-        || file_name.ends_with(".pem")
-        || file_name.ends_with(".key")
-        || file_name.ends_with(".p12")
-        || file_name.ends_with(".pfx")
-    {
+    let matches_sensitive_name = |name: &str| -> bool {
+        name == ".env"
+            || name.starts_with(".env.")
+            || name == ".npmrc"
+            || name == ".netrc"
+            || name == ".pypirc"
+            || name == ".git-credentials"
+            || name == ".pgpass"
+            || name == ".claude.json"
+            || name == "kubeconfig"
+            || name.starts_with("kubeconfig.")
+            || name.ends_with(".kubeconfig")
+            || name.ends_with("_kubeconfig")
+            || name.ends_with("-kubeconfig")
+            || name == "credentials"
+            || name == "credentials.json"
+            || name == "id_rsa"
+            || name == "id_ed25519"
+            || name == "id_ecdsa"
+            || name == "id_dsa"
+            || name == "terraform.tfstate"
+            || name.starts_with("terraform.tfstate.")
+            || name.ends_with(".tfstate")
+            || name.ends_with(".tfvars")
+            || name.ends_with(".tfvars.json")
+            || name.ends_with(".pem")
+            || name.ends_with(".key")
+            || name.ends_with(".p12")
+            || name.ends_with(".pfx")
+            || name.ends_with(".kdbx")
+            || name.ends_with(".age")
+    };
+
+    if let Some(&leaf) = components.last() {
+        let trimmed = leaf.trim_end_matches([' ', '.']);
+        if matches_sensitive_name(leaf) || (!trimmed.is_empty() && matches_sensitive_name(trimmed))
+        {
+            return true;
+        }
+    }
+
+    if components.iter().any(|c| {
+        matches!(
+            c.trim_end_matches([' ', '.']),
+            ".ssh" | ".aws" | ".gnupg" | ".kube"
+        )
+    }) {
         return true;
     }
 
-    if lower.contains("/.ssh/")
-        || lower.starts_with(".ssh/")
-        || lower.contains("/.aws/")
-        || lower.starts_with(".aws/")
-        || lower.contains("/.gnupg/")
-        || lower.starts_with(".gnupg/")
-        || lower.contains("/.kube/")
-        || lower.starts_with(".kube/")
-        || lower.contains("/.config/gh/")
-        || lower.starts_with(".config/gh/")
-        || lower.contains("secret")
-        || lower.contains("token")
-    {
+    if components.windows(2).any(|pair| {
+        let a = pair[0].trim_end_matches([' ', '.']);
+        let b = pair[1].trim_end_matches([' ', '.']);
+        (a == ".config" && b == "gh") || (a == ".docker" && b == "config.json")
+    }) {
         return true;
     }
-    false
+
+    lower.contains("secret") || lower.contains("token")
 }
 
 /// Extract the TLS Server Name Indication (SNI) hostname from an outbound TLS `ClientHello`
@@ -823,8 +1003,15 @@ pub fn extract_http_request(data: &[u8]) -> Option<(String, String, Option<Strin
 
 pub fn format_net_target(domain: Option<&str>, ip: Ipv4Addr, port: u16) -> (String, String) {
     match domain {
-        Some(d) => (d.to_ascii_lowercase(), format!("{d}:{port}")),
-        None => (ip.to_string(), format!("{ip}:{port}")),
+        Some(d) => {
+            let norm = d.trim_end_matches('.').to_ascii_lowercase();
+            let target = format!("{norm}:{port}");
+            (target.clone(), target)
+        }
+        None => {
+            let target = format!("{ip}:{port}");
+            (target.clone(), target)
+        }
     }
 }
 
@@ -879,9 +1066,118 @@ mod tests {
         assert!(is_sensitive_path(".aws/credentials"));
         assert!(is_sensitive_path("certs/private.pem"));
         assert!(is_sensitive_path("config/github_token.txt"));
+        assert!(is_sensitive_path(".docker/config.json"));
+        assert!(is_sensitive_path("home/user/.docker/config.json"));
+        assert!(is_sensitive_path("kubeconfig"));
+        assert!(is_sensitive_path("k8s/prod.kubeconfig"));
+        assert!(is_sensitive_path("infra/prod.tfvars"));
+        assert!(is_sensitive_path("infra/terraform.tfstate"));
+        assert!(is_sensitive_path("infra/terraform.tfstate.backup"));
+        assert!(is_sensitive_path(".pgpass"));
+        assert!(is_sensitive_path("/home/user/.claude.json"));
+        assert!(is_sensitive_path("vault/passwords.kdbx"));
+        assert!(is_sensitive_path("keys/backup.age"));
+        assert!(is_sensitive_path(".ssh"));
+        assert!(is_sensitive_path("/workspace/.kube"));
+        assert!(is_sensitive_path("/workspace/.aws"));
+        assert!(is_sensitive_path("/workspace/.gnupg"));
         assert!(!is_sensitive_path("src/main.rs"));
         assert!(!is_sensitive_path("package.json"));
         assert!(!is_sensitive_path("README.md"));
+        assert!(!is_sensitive_path("Dockerfile"));
+    }
+
+    #[test]
+    fn approval_pause_guard_resumes_when_callback_panics() {
+        let cfg = MonitorConfig {
+            freeze_on_ask: true,
+            approval_callback: Some(Arc::new(|_| panic!("simulated callback failure"))),
+            ..MonitorConfig::default()
+        };
+        let monitor = Monitor::new(cfg, PauseController::new(Engine::default()));
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            monitor.request_approval(
+                ApprovalKind::NetConnect,
+                "example.com:443",
+                "example.com:443".into(),
+                None,
+            );
+        }));
+        assert!(res.is_err());
+        assert!(
+            !monitor.pause.is_paused(),
+            "VM must not remain paused after a panicking approval callback"
+        );
+    }
+
+    #[test]
+    fn concurrent_identical_approvals_coalesce_and_release_pause() {
+        use std::sync::atomic::AtomicUsize;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let entered_cb = Arc::clone(&entered);
+        let release_cb = Arc::clone(&release);
+
+        let cfg = MonitorConfig {
+            freeze_on_ask: true,
+            approval_callback: Some(Arc::new(move |_| {
+                calls_cb.fetch_add(1, Ordering::SeqCst);
+                entered_cb.wait();
+                release_cb.wait();
+                ApprovalDecision::AllowAlways
+            })),
+            ..MonitorConfig::default()
+        };
+        let monitor = Monitor::new(cfg, PauseController::new(Engine::default()));
+
+        let m1 = Arc::clone(&monitor);
+        let t1 = std::thread::spawn(move || {
+            m1.request_approval(
+                ApprovalKind::NetConnect,
+                "cdn.example:443",
+                "cdn.example:443".into(),
+                None,
+            )
+        });
+        entered.wait();
+        assert!(monitor.pause.is_paused());
+
+        let m2 = Arc::clone(&monitor);
+        let t2 = std::thread::spawn(move || {
+            m2.request_approval(
+                ApprovalKind::NetConnect,
+                "cdn.example:443",
+                "cdn.example:443".into(),
+                None,
+            )
+        });
+        // Give follower a moment to park on the coalesced slot.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        release.wait();
+
+        assert_eq!(t1.join().unwrap(), ApprovalDecision::AllowAlways);
+        assert_eq!(t2.join().unwrap(), ApprovalDecision::AllowAlways);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!monitor.pause.is_paused());
+    }
+
+    #[test]
+    fn net_target_binds_remember_key_to_authority_and_port() {
+        let ip = Ipv4Addr::new(93, 184, 216, 34);
+        assert_eq!(
+            format_net_target(Some("Example.COM."), ip, 443),
+            ("example.com:443".into(), "example.com:443".into())
+        );
+        assert_eq!(
+            format_net_target(Some("example.com"), ip, 80),
+            ("example.com:80".into(), "example.com:80".into())
+        );
+        assert_eq!(
+            format_net_target(None, ip, 443),
+            ("93.184.216.34:443".into(), "93.184.216.34:443".into())
+        );
     }
 
     #[test]

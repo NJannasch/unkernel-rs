@@ -212,7 +212,7 @@ pub fn apply_landlock(
     const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
     const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
 
-    // Filesystem access rights (ABI v1..v3)
+    // Filesystem access rights (ABI v1..v5)
     const ACCESS_FS_EXECUTE: u64 = 1 << 0;
     const ACCESS_FS_WRITE_FILE: u64 = 1 << 1;
     const ACCESS_FS_READ_FILE: u64 = 1 << 2;
@@ -228,15 +228,20 @@ pub fn apply_landlock(
     const ACCESS_FS_MAKE_SYM: u64 = 1 << 12;
     const ACCESS_FS_REFER: u64 = 1 << 13; // ABI v2+
     const ACCESS_FS_TRUNCATE: u64 = 1 << 14; // ABI v3+
+    const ACCESS_FS_IOCTL_DEV: u64 = 1 << 15; // ABI v5+
 
     // Network access rights (ABI v4+)
     const ACCESS_NET_BIND_TCP: u64 = 1 << 0;
     const ACCESS_NET_CONNECT_TCP: u64 = 1 << 1;
 
+    // Scoped IPC restrictions (ABI v6+)
+    const LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
+
     #[repr(C)]
     struct LandlockRulesetAttr {
         handled_access_fs: u64,
         handled_access_net: u64,
+        scoped: u64,
     }
 
     #[repr(C, packed)]
@@ -283,21 +288,36 @@ pub fn apply_landlock(
     if abi >= 3 {
         handled_fs |= ACCESS_FS_TRUNCATE;
     }
+    if abi >= 5 {
+        handled_fs |= ACCESS_FS_IOCTL_DEV;
+    }
 
-    let (handled_net, attr_size) = if abi >= 4 {
+    let (handled_net, scoped, attr_size) = if abi >= 6 {
         let net_mask = if allow_outbound_tcp {
             ACCESS_NET_BIND_TCP
         } else {
             ACCESS_NET_BIND_TCP | ACCESS_NET_CONNECT_TCP
         };
-        (net_mask, std::mem::size_of::<LandlockRulesetAttr>())
+        (
+            net_mask,
+            LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET,
+            std::mem::size_of::<LandlockRulesetAttr>(),
+        )
+    } else if abi >= 4 {
+        let net_mask = if allow_outbound_tcp {
+            ACCESS_NET_BIND_TCP
+        } else {
+            ACCESS_NET_BIND_TCP | ACCESS_NET_CONNECT_TCP
+        };
+        (net_mask, 0u64, std::mem::size_of::<u64>() * 2)
     } else {
-        (0u64, std::mem::size_of::<u64>())
+        (0u64, 0u64, std::mem::size_of::<u64>())
     };
 
     let attr = LandlockRulesetAttr {
         handled_access_fs: handled_fs,
         handled_access_net: handled_net,
+        scoped,
     };
 
     let ruleset_fd = unsafe {
@@ -410,4 +430,40 @@ pub fn apply_landlock(
         net_blocked: false,
         reason: Some("Landlock is Linux-only".to_string()),
     })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn child_thread_landlock_does_not_restrict_parent_or_stack_layers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let probe = tmp.path().join("probe.txt");
+        std::fs::write(&probe, b"ok").unwrap();
+
+        // Spawn >16 sequential sandboxed worker threads to verify no E2BIG layer stacking occurs
+        // on the caller thread.
+        for _ in 0..20 {
+            let probe_child = probe.clone();
+            let status = std::thread::spawn(move || {
+                let st = apply_landlock(&[], false).expect("apply_landlock in child thread");
+                if st.enabled {
+                    assert!(
+                        std::fs::File::open(&probe_child).is_err(),
+                        "sandboxed child thread must not open ungranted paths"
+                    );
+                }
+                st
+            })
+            .join()
+            .unwrap();
+
+            // Parent thread remains unrestricted regardless of child Landlock enforcement.
+            assert!(std::fs::File::open(&probe).is_ok());
+            if !status.enabled {
+                break;
+            }
+        }
+    }
 }

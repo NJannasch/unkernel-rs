@@ -13,6 +13,10 @@ pub const VSOCK_HEADER_SIZE: usize = 44;
 
 const FIRST_HOST_PORT: u32 = 49152;
 const DEFAULT_BUF_ALLOC: u32 = 262_144;
+const MAX_TOTAL_CONNS: usize = 128;
+const MAX_GUEST_CONNS: usize = 64;
+const MAX_TOTAL_HANDLERS: usize = 32;
+const DEFAULT_LISTENER_CONNS: usize = 16;
 
 const TYPE_STREAM: u16 = 1;
 
@@ -102,15 +106,17 @@ struct ConnInner {
 struct ConnHandle {
     local_port: u32,
     remote_port: u32,
+    guest_initiated: bool,
     inner: Mutex<ConnInner>,
     cv: Condvar,
 }
 
 impl ConnHandle {
-    fn new(local_port: u32, remote_port: u32, state: ConnState) -> Self {
+    fn new(local_port: u32, remote_port: u32, state: ConnState, guest_initiated: bool) -> Self {
         Self {
             local_port,
             remote_port,
+            guest_initiated,
             inner: Mutex::new(ConnInner {
                 state,
                 rx_buf: VecDeque::new(),
@@ -139,6 +145,13 @@ impl ConnHandle {
 type RaiseIrqFn = Arc<dyn Fn() + Send + Sync>;
 type ListenerHandler = Arc<dyn Fn(VsockStream) + Send + Sync>;
 
+#[derive(Clone)]
+struct ListenerEntry {
+    handler: ListenerHandler,
+    workers: Arc<Workers>,
+    max_conns: usize,
+}
+
 struct HostState {
     guest_cid: u64,
     max_payload: usize,
@@ -147,7 +160,7 @@ struct HostState {
     next_port: u32,
     to_guest: FrameQueue,
     conns: HashMap<(u32, u32), Arc<ConnHandle>>,
-    listeners: HashMap<u32, ListenerHandler>,
+    listeners: HashMap<u32, ListenerEntry>,
 }
 
 /// Host-side virtio-vsock multiplexer bridged to `wasm_driver_vsock_*`.
@@ -257,12 +270,16 @@ impl VsockHost {
                 .get(&h.dst_port)
                 .cloned()
         };
-        let Some(handler) = listener else {
+        let Some(listener) = listener else {
             self.send_rst(h.src_cid, h.dst_port, h.src_port, h.pkt_type);
             return 0;
         };
 
-        let Some(permit) = self.handlers.acquire(32) else {
+        let Some(port_permit) = listener.workers.acquire(listener.max_conns) else {
+            self.send_rst(h.src_cid, h.dst_port, h.src_port, h.pkt_type);
+            return 0;
+        };
+        let Some(permit) = self.handlers.acquire(MAX_TOTAL_HANDLERS) else {
             self.send_rst(h.src_cid, h.dst_port, h.src_port, h.pkt_type);
             return 0;
         };
@@ -270,6 +287,7 @@ impl VsockHost {
             h.dst_port,
             h.src_port,
             ConnState::Established,
+            true,
         ));
         {
             let mut c = conn.inner.lock().unwrap();
@@ -278,7 +296,12 @@ impl VsockHost {
         }
         {
             let mut st = self.state.lock().unwrap();
-            if st.closed || st.conns.len() >= 128 || st.conns.contains_key(&key) {
+            let guest_conns = st.conns.values().filter(|c| c.guest_initiated).count();
+            if st.closed
+                || st.conns.len() >= MAX_TOTAL_CONNS
+                || guest_conns >= MAX_GUEST_CONNS
+                || st.conns.contains_key(&key)
+            {
                 drop(st);
                 self.send_rst(h.src_cid, h.dst_port, h.src_port, h.pkt_type);
                 return 0;
@@ -290,10 +313,12 @@ impl VsockHost {
         }
 
         let stream = VsockStream::new(self.clone(), conn.clone());
+        let handler = listener.handler;
         if std::thread::Builder::new()
             .name(format!("vsock-accept-{}", h.dst_port))
             .spawn(move || {
                 let _permit = permit;
+                let _port_permit = port_permit;
                 handler(stream);
             })
             .is_err()
@@ -308,11 +333,23 @@ impl VsockHost {
     where
         F: Fn(VsockStream) + Send + Sync + 'static,
     {
-        self.state
-            .lock()
-            .unwrap()
-            .listeners
-            .insert(port, Arc::new(handler));
+        self.listen_with_limit(port, DEFAULT_LISTENER_CONNS, handler);
+    }
+
+    /// Register a host listener on `port` with an explicit concurrent handler budget so one
+    /// listener cannot exhaust shared host handler or connection capacity.
+    pub(crate) fn listen_with_limit<F>(&self, port: u32, max_conns: usize, handler: F)
+    where
+        F: Fn(VsockStream) + Send + Sync + 'static,
+    {
+        self.state.lock().unwrap().listeners.insert(
+            port,
+            ListenerEntry {
+                handler: Arc::new(handler),
+                workers: Arc::default(),
+                max_conns: max_conns.clamp(1, MAX_TOTAL_HANDLERS),
+            },
+        );
     }
 
     /// Open a host-initiated stream connection to guest `remote_port` (e.g. `1022` for `kwtty`).
@@ -329,7 +366,7 @@ impl VsockHost {
                     "vsock closed",
                 ));
             }
-            if st.conns.len() >= 128 {
+            if st.conns.len() >= MAX_TOTAL_CONNS {
                 return Err(io::Error::other("vsock connection limit reached"));
             }
             let mut local = st.next_port;
@@ -346,7 +383,12 @@ impl VsockHost {
             } else {
                 local + 1
             };
-            let c = Arc::new(ConnHandle::new(local, remote_port, ConnState::Connecting));
+            let c = Arc::new(ConnHandle::new(
+                local,
+                remote_port,
+                ConnState::Connecting,
+                false,
+            ));
             st.conns.insert((local, remote_port), c.clone());
             c
         };
@@ -839,7 +881,7 @@ mod tests {
     #[test]
     fn dropping_the_last_stream_releases_the_connection() {
         let host = VsockHost::new(Arc::new(|| {}));
-        let conn = Arc::new(ConnHandle::new(1, 2, ConnState::Established));
+        let conn = Arc::new(ConnHandle::new(1, 2, ConnState::Established, false));
         host.state
             .lock()
             .unwrap()
@@ -856,7 +898,7 @@ mod tests {
     #[test]
     fn ready_vsock_io_respects_expired_deadlines() {
         let host = VsockHost::new(Arc::new(|| {}));
-        let conn = Arc::new(ConnHandle::new(4000, 1022, ConnState::Established));
+        let conn = Arc::new(ConnHandle::new(4000, 1022, ConnState::Established, false));
         {
             let mut state = conn.inner.lock().unwrap();
             state.rx_buf.push_back(1);
@@ -875,6 +917,51 @@ mod tests {
                 .kind(),
             io::ErrorKind::TimedOut
         );
+    }
+
+    #[test]
+    fn bounded_listener_does_not_starve_host_connect_capacity() {
+        let host = VsockHost::new(Arc::new(|| {}));
+        let (hold_tx, hold_rx) = std::sync::mpsc::channel::<()>();
+        let hold_rx = Arc::new(Mutex::new(hold_rx));
+        host.listen_with_limit(564, 2, move |_stream| {
+            let _ = hold_rx.lock().unwrap().recv_timeout(Duration::from_secs(2));
+        });
+        let req = |src_port: u32| {
+            VsockHeader {
+                src_cid: VSOCK_GUEST_CID,
+                dst_cid: VSOCK_HOST_CID,
+                src_port,
+                dst_port: 564,
+                len: 0,
+                pkt_type: TYPE_STREAM,
+                op: OP_REQUEST,
+                flags: 0,
+                buf_alloc: DEFAULT_BUF_ALLOC,
+                fwd_cnt: 0,
+            }
+            .encode(&[])
+        };
+        for src_port in 10_000..10_006 {
+            host.driver_send(&req(src_port));
+        }
+        let mut responses = 0usize;
+        let mut resets = 0usize;
+        while let Some(pkt) = host.driver_recv() {
+            let hdr = VsockHeader::decode(&pkt).unwrap();
+            match hdr.op {
+                OP_RESPONSE => responses += 1,
+                OP_RST => resets += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(responses, 2);
+        assert_eq!(resets, 4);
+        // Host-initiated connection table remains available even while listener is saturated.
+        assert!(host.state.lock().unwrap().conns.len() < MAX_TOTAL_CONNS);
+        let _ = hold_tx.send(());
+        let _ = hold_tx.send(());
+        host.shutdown();
     }
 
     mod properties {

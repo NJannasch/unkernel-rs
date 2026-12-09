@@ -7,17 +7,19 @@ use crate::kwtty::{ExecOptions, exec_subprocess};
 use crate::limits::{WorkerPermit, Workers};
 use crate::monitor::{ApprovalKind, AuditEvent, Monitor, is_sensitive_path, now_unix_ms};
 use crate::vsock::{VsockHost, VsockStream};
-use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_tempfile::cap_std::fs::{Dir, Metadata, OpenOptions};
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::de::{Error as _, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use wasmtime::{Result, bail, format_err};
 
 mod cow_file;
@@ -29,6 +31,12 @@ const P9_VERSION: &str = "9P2000.L";
 const DEFAULT_MSIZE: u32 = 131_072;
 const HDR_LEN: usize = 7;
 const MAX_OPEN_FILES: usize = 128;
+const MAX_P9_CONNS: usize = 16;
+const MAX_UNATTACHED_P9_CONNS: usize = 4;
+const P9_PREATTACH_TIMEOUT: Duration = Duration::from_secs(5);
+const P9_MAX_PREATTACH_FRAMES: usize = 8;
+/// Permission mask applied when writing or committing host filesystem entries (strips S_ISUID/S_ISGID).
+const HOST_MODE_MASK: u32 = 0o1777;
 
 // 9P2000.L message types
 const RLERROR: u8 = 7;
@@ -186,6 +194,7 @@ struct CowLayer {
 }
 
 const MAX_ENTRIES: usize = 2048;
+const MAX_READDIR_ENTRIES: usize = 65_536;
 const MAX_PATH_BYTES: usize = 1024;
 const MAX_LINK_BYTES: usize = 4096;
 
@@ -193,6 +202,84 @@ fn valid_overlay_path(key: &str) -> bool {
     key.len() <= MAX_PATH_BYTES
         && key.split('/').count() <= 64
         && (key.is_empty() || key.split('/').all(|c| validate_component(c).is_ok()))
+}
+
+fn proper_ancestors(key: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut offset = 0;
+    while let Some(rel_idx) = key[offset..].find('/') {
+        let idx = offset + rel_idx;
+        if idx > 0 {
+            out.push(&key[..idx]);
+        }
+        offset = idx + 1;
+    }
+    out
+}
+
+fn validate_symlink_target(
+    key: &str,
+    target: &str,
+    allow_absolute: bool,
+) -> std::result::Result<(), u32> {
+    if target.len() > MAX_LINK_BYTES {
+        return Err(ENOSPC);
+    }
+    if target.is_empty() || target.contains('\0') {
+        return Err(EINVAL);
+    }
+    #[cfg(windows)]
+    if target.starts_with('\\') || target.contains(':') {
+        return Err(EINVAL);
+    }
+    let mut depth = if target.starts_with('/') {
+        if !allow_absolute {
+            return Err(EACCES);
+        }
+        0
+    } else {
+        parent_key(key)
+            .split('/')
+            .filter(|seg| !seg.is_empty())
+            .count()
+    };
+    for seg in target.split(|c| c == '/' || (cfg!(windows) && c == '\\')) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if depth == 0 {
+                    return Err(EACCES);
+                }
+                depth -= 1;
+            }
+            _ => depth += 1,
+        }
+    }
+    Ok(())
+}
+
+fn validate_overlay_invariants(
+    entries: &BTreeMap<String, CowEntry>,
+    allow_absolute_symlinks: bool,
+) -> std::result::Result<(), &'static str> {
+    for (key, entry) in entries {
+        if !valid_overlay_path(key) {
+            return Err("invalid workspace path");
+        }
+        for anc in proper_ancestors(key) {
+            if let Some(anc_entry) = entries.get(anc)
+                && !matches!(anc_entry, CowEntry::Dir { .. })
+            {
+                return Err("workspace entry has non-directory ancestor");
+            }
+        }
+        if let CowEntry::Symlink { target, .. } = entry
+            && validate_symlink_target(key, target, allow_absolute_symlinks).is_err()
+        {
+            return Err("workspace symlink target escapes mount root");
+        }
+    }
+    Ok(())
 }
 
 fn deserialize_opaque_dirs<'de, D: serde::Deserializer<'de>>(
@@ -250,15 +337,22 @@ fn deserialize_cow_entries<'de, D: serde::Deserializer<'de>>(
                     return Err(A::Error::custom("invalid or duplicate workspace path"));
                 }
                 let entry = map.next_value::<CowEntry>()?;
-                if matches!(&entry, CowEntry::Symlink {target,..} if target.len() > MAX_LINK_BYTES)
-                {
-                    return Err(A::Error::custom("excessive workspace link target"));
+                if let CowEntry::Symlink { target, .. } = &entry {
+                    if target.len() > MAX_LINK_BYTES {
+                        return Err(A::Error::custom("excessive workspace link target"));
+                    }
+                    if validate_symlink_target(&key, target, true).is_err() {
+                        return Err(A::Error::custom(
+                            "workspace symlink target escapes mount root",
+                        ));
+                    }
                 }
                 remaining = remaining
                     .checked_sub(entry.block_count())
                     .ok_or_else(|| A::Error::custom("snapshot workspace exceeds its data limit"))?;
                 entries.insert(key, entry);
             }
+            validate_overlay_invariants(&entries, true).map_err(A::Error::custom)?;
             Ok(entries)
         }
     }
@@ -407,18 +501,7 @@ impl CowLayer {
         Ok(meta_perm(meta))
     }
 
-    fn read_link(&self, root: &Arc<Dir>, rel: &Path) -> std::result::Result<String, u32> {
-        let key = norm_rel_key(rel);
-        if let Some(entry) = self.entries.get(&key) {
-            return match entry {
-                CowEntry::Symlink { target, .. } => Ok(target.clone()),
-                CowEntry::Whiteout => Err(ENOENT),
-                _ => Err(EINVAL),
-            };
-        }
-        if self.is_host_hidden(&key) {
-            return Err(ENOENT);
-        }
+    fn read_backing_link(&self, root: &Arc<Dir>, rel: &Path) -> std::result::Result<String, u32> {
         let path = export_entry(root, rel)?;
         if let Some(image) = &self.image_metadata
             && image.mode(rel).map_err(io_to_errno)? == Some(LINK_MODE)
@@ -439,6 +522,61 @@ impl CowLayer {
             .map_err(io_to_errno)?
             .to_string_lossy()
             .into_owned())
+    }
+
+    fn read_link(&self, root: &Arc<Dir>, rel: &Path) -> std::result::Result<String, u32> {
+        let key = norm_rel_key(rel);
+        if let Some(entry) = self.entries.get(&key) {
+            return match entry {
+                CowEntry::Symlink { target, .. } => Ok(target.clone()),
+                CowEntry::Whiteout => Err(ENOENT),
+                _ => Err(EINVAL),
+            };
+        }
+        if self.is_host_hidden(&key) {
+            return Err(ENOENT);
+        }
+        self.read_backing_link(root, rel)
+    }
+
+    /// Ensure every proper ancestor of `key` is a real directory in the overlay or backing root,
+    /// rejecting non-directory or symlink parents.
+    fn ensure_dir_ancestors(
+        &self,
+        host_root: &Arc<Dir>,
+        key: &str,
+    ) -> std::result::Result<(), u32> {
+        let mut host_dir = Some(host_root.clone());
+        for anc in proper_ancestors(key) {
+            let seg = anc.rsplit('/').next().unwrap_or(anc);
+            if let Some(entry) = self.entries.get(anc) {
+                match entry {
+                    CowEntry::Dir { .. } => {
+                        if self.opaque_dirs.contains(anc) {
+                            host_dir = None;
+                        } else if let Some(dir) = host_dir {
+                            host_dir = dir.open_dir_nofollow(seg).ok().map(Arc::new);
+                        }
+                    }
+                    CowEntry::Whiteout => return Err(ENOENT),
+                    CowEntry::File { .. } | CowEntry::Symlink { .. } => return Err(ENOTDIR),
+                }
+            } else {
+                if self.is_host_hidden(anc) {
+                    return Err(ENOENT);
+                }
+                let Some(dir) = host_dir else {
+                    return Err(ENOENT);
+                };
+                let next = dir.open_dir_nofollow(seg).map_err(|e| match e.kind() {
+                    io::ErrorKind::NotFound => ENOENT,
+                    io::ErrorKind::PermissionDenied => EACCES,
+                    _ => ENOTDIR,
+                })?;
+                host_dir = Some(Arc::new(next));
+            }
+        }
+        Ok(())
     }
 
     fn ino_for(&self, rel: &Path) -> u64 {
@@ -553,6 +691,7 @@ impl CowLayer {
     ) -> std::result::Result<(), u32> {
         let key = norm_rel_key(rel);
         self.reserve_entry(&key)?;
+        self.ensure_dir_ancestors(host_root, &key)?;
         let budget = WORKSPACE_BLOCK_LIMIT - self.block_count();
         if let Some(entry) = self.entries.get_mut(&key) {
             return match entry {
@@ -594,7 +733,7 @@ impl CowLayer {
             && let Ok(rd) = host_path.root.read_dir(&host_path.rel)
         {
             for dent in rd.flatten() {
-                if by_name.len() >= MAX_ENTRIES {
+                if by_name.len() >= MAX_READDIR_ENTRIES {
                     return Err(ENOSPC);
                 }
                 let Ok(meta) = dent.metadata() else { continue };
@@ -674,6 +813,37 @@ impl CowLayer {
         Ok(by_name.into_values().collect())
     }
 
+    fn dir_has_children(
+        &self,
+        host_root: &Arc<Dir>,
+        dir_rel: &Path,
+    ) -> std::result::Result<bool, u32> {
+        let dir_key = norm_rel_key(dir_rel);
+        for (k, entry) in &self.entries {
+            if !k.is_empty() && parent_key(k) == dir_key && !matches!(entry, CowEntry::Whiteout) {
+                return Ok(true);
+            }
+        }
+        if !self.is_host_hidden(&dir_key)
+            && !self.opaque_dirs.contains(&dir_key)
+            && let Ok(host_path) = export_entry(host_root, dir_rel)
+            && let Ok(rd) = host_path.root.read_dir(&host_path.rel)
+        {
+            for dent in rd.flatten() {
+                let name = dent.file_name().to_string_lossy().into_owned();
+                let child_key = if dir_key.is_empty() {
+                    name
+                } else {
+                    format!("{dir_key}/{name}")
+                };
+                if !matches!(self.entries.get(&child_key), Some(CowEntry::Whiteout)) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     fn purge_subtree(&mut self, key: &str) {
         let prefix = format!("{key}/");
         self.entries.retain(|k, _| !k.starts_with(&prefix));
@@ -698,7 +868,7 @@ impl CowLayer {
         if !expect_dir && st.is_dir {
             return Err(EISDIR);
         }
-        if st.is_dir && !self.merged_children(host_root, rel)?.is_empty() {
+        if st.is_dir && self.dir_has_children(host_root, rel)? {
             return Err(ENOTEMPTY);
         }
         self.reserve_entry(&key)?;
@@ -752,9 +922,7 @@ impl CowLayer {
             );
         } else {
             let target = self.read_link(host_root, src_rel)?;
-            if target.len() > MAX_LINK_BYTES {
-                return Err(ENOSPC);
-            }
+            validate_symlink_target(&dst_key, &target, self.image_metadata.is_some())?;
             staged.entries.insert(
                 dst_key,
                 CowEntry::Symlink {
@@ -780,6 +948,7 @@ impl CowLayer {
         if from_key.is_empty() {
             return Err(EBUSY);
         }
+        self.ensure_dir_ancestors(host_root, &to_key)?;
         let from_prefix = format!("{from_key}/");
         let to_prefix = format!("{to_key}/");
         if to_key.starts_with(&from_prefix) || from_key.starts_with(&to_prefix) {
@@ -886,9 +1055,15 @@ impl CowLayer {
     }
 
     fn diff(&self, host_root: Option<&Arc<Dir>>, guest_path: &str) -> WorkspaceDiff {
-        let mut created = Vec::new();
-        let mut modified = Vec::new();
-        let mut deleted = Vec::new();
+        let mut created = BTreeSet::new();
+        let mut modified = BTreeSet::new();
+        let mut deleted = BTreeSet::new();
+        let mut dirs_to_check_deleted: BTreeSet<&str> = self
+            .opaque_dirs
+            .iter()
+            .filter(|k| !k.is_empty())
+            .map(String::as_str)
+            .collect();
 
         for (k, entry) in &self.entries {
             if k.is_empty() {
@@ -900,12 +1075,17 @@ impl CowLayer {
                 .and_then(|hp| hp.metadata().ok());
             match entry {
                 CowEntry::Whiteout => {
-                    if host_exists.is_some() {
-                        deleted.push(k.clone());
+                    if let Some(meta) = host_exists {
+                        deleted.insert(k.clone());
+                        if meta.is_dir() {
+                            dirs_to_check_deleted.insert(k.as_str());
+                        }
                     }
                 }
                 CowEntry::File { data, mode, .. } => match host_exists {
-                    None => created.push(k.clone()),
+                    None => {
+                        created.insert(k.clone());
+                    }
                     Some(meta) => {
                         let same = meta.is_file()
                             && (self.image_metadata.is_none()
@@ -917,39 +1097,63 @@ impl CowLayer {
                                     data.matches_backing(file).unwrap_or(false)
                                 });
                         if !same {
-                            modified.push(k.clone());
+                            modified.insert(k.clone());
                         }
                     }
                 },
                 CowEntry::Dir { mode, .. } => {
                     if host_exists.is_none() {
-                        created.push(k.clone());
+                        created.insert(k.clone());
                     } else if host_exists.as_ref().is_some_and(|m| {
                         !m.is_dir()
                             || (self.image_metadata.is_some()
                                 && self.backing_mode(&rel, m) != Ok(*mode))
                     }) {
-                        modified.push(k.clone());
+                        modified.insert(k.clone());
                     }
                 }
-                CowEntry::Symlink { .. } => {
+                CowEntry::Symlink { target, .. } => {
+                    let label = format!("{k} -> {target}");
                     if host_exists.is_none() {
-                        created.push(k.clone());
+                        created.insert(label);
                     } else {
-                        modified.push(k.clone());
+                        let same = host_exists.as_ref().is_some_and(|m| {
+                            (m.is_symlink()
+                                || (self.image_metadata.is_some()
+                                    && self.backing_mode(&rel, m) == Ok(LINK_MODE)))
+                                && host_root
+                                    .and_then(|root| self.read_backing_link(root, &rel).ok())
+                                    .is_some_and(|existing| existing == *target)
+                        });
+                        if !same {
+                            modified.insert(label);
+                        }
                     }
                 }
             }
         }
 
-        created.sort();
-        modified.sort();
-        deleted.sort();
+        if let Some(root) = host_root {
+            for dir_key in dirs_to_check_deleted {
+                let mut descendants = Vec::new();
+                collect_host_descendants(root, dir_key, &mut descendants);
+                for desc in descendants {
+                    let recreated = self
+                        .entries
+                        .get(&desc)
+                        .is_some_and(|e| !matches!(e, CowEntry::Whiteout));
+                    if !recreated {
+                        deleted.insert(desc);
+                    }
+                }
+            }
+        }
+
         WorkspaceDiff {
             guest_path: guest_path.to_string(),
-            created,
-            modified,
-            deleted,
+            created: created.into_iter().collect(),
+            modified: modified.into_iter().collect(),
+            deleted: deleted.into_iter().collect(),
         }
     }
 
@@ -973,12 +1177,26 @@ impl CowLayer {
         if let Err(error) = self.apply_commit(host_root, &mut commit) {
             return Err(commit.rollback(error));
         }
+        commit.finish();
         self.entries.clear();
         self.opaque_dirs.clear();
         Ok(diff)
     }
 
     fn apply_commit(&self, host_root: &Arc<Dir>, commit: &mut WorkspaceCommit) -> Result<()> {
+        validate_overlay_invariants(&self.entries, self.image_metadata.is_some())
+            .map_err(|msg| format_err!("invalid workspace overlay: {msg}"))?;
+        for key in &self.opaque_dirs {
+            if key.is_empty() || !valid_overlay_path(key) {
+                bail!("invalid opaque directory {key}");
+            }
+        }
+        let host_mode_mask = if self.image_metadata.is_some() {
+            0o777
+        } else {
+            HOST_MODE_MASK
+        };
+
         let mut staged = Vec::new();
         for (key, entry) in &self.entries {
             if key.is_empty() {
@@ -992,9 +1210,11 @@ impl CowLayer {
                         .open_with(&path.rel, OpenOptions::new().write(true).create_new(true))?
                         .into_std();
                     data.write_to(&file)?;
-                    set_handle_mode(&file, *mode)?;
+                    set_handle_mode(&file, *mode & host_mode_mask)?;
                 }
                 CowEntry::Symlink { target, .. } => {
+                    validate_symlink_target(key, target, self.image_metadata.is_some())
+                        .map_err(|errno| format_err!("stage symlink {key}: errno {errno}"))?;
                     if self.image_metadata.is_some() {
                         path.root
                             .open_with(&path.rel, OpenOptions::new().write(true).create_new(true))?
@@ -1068,7 +1288,7 @@ impl CowLayer {
             let (dir, _) = open_cow_path(&path, OpenOptions::new().read(true), None)
                 .map_err(|errno| format_err!("commit open directory {key}: errno {errno}"))?;
             let permissions = dir.metadata()?.permissions();
-            set_handle_mode(&dir, mode)?;
+            set_handle_mode(&dir, mode & host_mode_mask)?;
             commit
                 .undo
                 .push(WorkspaceUndo::RestoreMode(dir, permissions));
@@ -1160,7 +1380,31 @@ impl WorkspaceCommit {
 
     fn back_up(&mut self, path: &EntryPath) -> io::Result<()> {
         let backup = EntryPath::new(&self.staging, format!("backup-{}", self.undo.len()));
-        path.rename(&backup)?;
+        #[cfg(unix)]
+        let restore_mode = {
+            use cap_tempfile::cap_std::fs::MetadataExt;
+            let meta = path.metadata()?;
+            if meta.is_dir() && (meta.mode() & 0o200) == 0 {
+                let (dir_file, _) = open_cow_path(path, OpenOptions::new().read(true), None)
+                    .map_err(|e| io::Error::from_raw_os_error(e as i32))?;
+                let orig = dir_file.metadata()?.permissions();
+                set_handle_mode(&dir_file, (meta.mode() & HOST_MODE_MASK) | 0o700)?;
+                Some((dir_file, orig))
+            } else {
+                None
+            }
+        };
+        if let Err(err) = path.rename(&backup) {
+            #[cfg(unix)]
+            if let Some((dir_file, orig)) = restore_mode {
+                let _ = dir_file.set_permissions(orig);
+            }
+            return Err(err);
+        }
+        #[cfg(unix)]
+        if let Some((dir_file, orig)) = restore_mode {
+            self.undo.push(WorkspaceUndo::RestoreMode(dir_file, orig));
+        }
         self.undo.push(WorkspaceUndo::Restore {
             backup,
             path: path.clone(),
@@ -1191,6 +1435,91 @@ impl WorkspaceCommit {
             failures.join(", ")
         )
     }
+
+    /// Make backed-up directories writable before removing `scratch` so read-only host subtrees
+    /// (e.g. `0o555`) never leave behind leaked `.tmp*` directories.
+    fn finish(self) {
+        make_dir_tree_removable(&self.staging, 0);
+        drop(self.undo);
+        drop(self.staging);
+        let _ = self.scratch.close();
+    }
+}
+
+fn collect_host_descendants(host_root: &Arc<Dir>, dir_key: &str, out: &mut Vec<String>) {
+    let mut cur = host_root.clone();
+    for seg in dir_key.split('/').filter(|s| !s.is_empty()) {
+        match cur.open_dir_nofollow(seg) {
+            Ok(next) => cur = Arc::new(next),
+            Err(_) => return,
+        }
+    }
+    collect_dir_descendants_rec(&cur, dir_key, out, 0);
+}
+
+fn collect_dir_descendants_rec(dir: &Dir, prefix: &str, out: &mut Vec<String>, depth: usize) {
+    if depth >= 64 {
+        return;
+    }
+    let Ok(entries) = dir.entries() else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let child_key = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let is_dir = entry.file_type().is_ok_and(|ft| ft.is_dir());
+        out.push(child_key.clone());
+        if is_dir && let Ok(sub) = dir.open_dir_nofollow(&name) {
+            collect_dir_descendants_rec(&sub, &child_key, out, depth + 1);
+        }
+    }
+}
+
+fn make_dir_tree_removable(dir: &Dir, depth: usize) {
+    if depth >= 64 {
+        return;
+    }
+    let Ok(entries) = dir.entries() else { return };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        let name = entry.file_name();
+        if !ft.is_dir() {
+            #[cfg(windows)]
+            if !ft.is_symlink()
+                && let Ok(meta) = dir.symlink_metadata(&name)
+                && meta.permissions().readonly()
+            {
+                let mut perms = meta.permissions();
+                perms.set_readonly(false);
+                let _ = dir.set_permissions(&name, perms);
+            }
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use cap_tempfile::cap_std::fs::MetadataExt;
+            let cur_mode = dir
+                .symlink_metadata(&name)
+                .map(|m| m.mode() & 0o7777)
+                .unwrap_or(0o700);
+            let _ = set_unix_mode_at(dir, &name, (cur_mode | 0o700) & HOST_MODE_MASK);
+        }
+        #[cfg(windows)]
+        {
+            if let Ok(meta) = dir.symlink_metadata(&name)
+                && meta.permissions().readonly()
+            {
+                let mut perms = meta.permissions();
+                perms.set_readonly(false);
+                let _ = dir.set_permissions(&name, perms);
+            }
+        }
+        if let Ok(sub) = dir.open_dir_nofollow(&name) {
+            make_dir_tree_removable(&sub, depth + 1);
+        }
+    }
 }
 
 /// Host directory export registered with the 9P server.
@@ -1202,6 +1531,7 @@ pub struct ExportSpec {
     pub read_only: bool,
     cow: Option<Arc<Mutex<CowLayer>>>,
     root: Arc<Dir>,
+    attach_claimed: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for ExportSpec {
@@ -1219,6 +1549,7 @@ impl std::fmt::Debug for ExportSpec {
 /// Manages the port-564 9P2000.L listener and active exports.
 pub struct P9Server {
     open_files: Arc<Workers>,
+    unattached_conns: Arc<Workers>,
     exports: Mutex<HashMap<String, Arc<ExportSpec>>>,
     next_id: Mutex<u32>,
     monitor: Option<Arc<Monitor>>,
@@ -1228,12 +1559,13 @@ impl P9Server {
     pub fn attach(vsock: &Arc<VsockHost>, monitor: Option<Arc<Monitor>>) -> Arc<Self> {
         let server = Arc::new(Self {
             open_files: Arc::default(),
+            unattached_conns: Arc::default(),
             exports: Mutex::new(HashMap::new()),
             next_id: Mutex::new(0),
             monitor,
         });
         let srv = server.clone();
-        vsock.listen(P9_VSOCK_PORT, move |stream| {
+        vsock.listen_with_limit(P9_VSOCK_PORT, MAX_P9_CONNS, move |stream| {
             srv.serve_connection(stream);
         });
         server
@@ -1264,8 +1596,17 @@ impl P9Server {
             host_dir,
             cap_tempfile::ambient_authority(),
         )?);
+        let mut token = [0u8; 16];
+        SystemRandom::new()
+            .fill(&mut token)
+            .map_err(|_| format_err!("failed to generate 9P export token"))?;
+        let mut hex = String::with_capacity(token.len() * 2);
+        for byte in token {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{byte:02x}");
+        }
         let mut id = self.next_id.lock().unwrap();
-        let name = format!("m{}", *id);
+        let name = format!("m{}-{hex}", *id);
         *id += 1;
         let spec = Arc::new(ExportSpec {
             name: name.clone(),
@@ -1274,6 +1615,7 @@ impl P9Server {
             read_only: read_only && cow_layer.is_none(),
             cow: cow_layer.map(|l| Arc::new(Mutex::new(l))),
             root,
+            attach_claimed: Arc::new(AtomicBool::new(false)),
         });
         self.exports.lock().unwrap().insert(name, spec.clone());
         Ok(spec)
@@ -1353,8 +1695,15 @@ impl P9Server {
         opts.user = Some("root".to_string());
         opts.timeout_ms = Some(timeout_ms);
 
-        let res = exec_subprocess(vsock, &opts)?;
+        let res = match exec_subprocess(vsock, &opts) {
+            Ok(res) => res,
+            Err(err) => {
+                self.exports.lock().unwrap().remove(&exp.name);
+                return Err(err);
+            }
+        };
         if res.exit_code != Some(0) {
+            self.exports.lock().unwrap().remove(&exp.name);
             let msg = format!(
                 "{} {}",
                 res.stderr_lossy().trim(),
@@ -1454,6 +1803,13 @@ impl P9Server {
     }
 
     fn serve_connection(&self, stream: VsockStream) {
+        let Some(unattached_permit) = self.unattached_conns.acquire(MAX_UNATTACHED_P9_CONNS) else {
+            stream.reset();
+            return;
+        };
+        let mut unattached_permit = Some(unattached_permit);
+        let attach_deadline = Instant::now() + P9_PREATTACH_TIMEOUT;
+        let mut preattach_frames = 0usize;
         let mut session = P9ConnSession {
             open_files: self.open_files.clone(),
             msize: DEFAULT_MSIZE,
@@ -1463,15 +1819,16 @@ impl P9Server {
         };
 
         loop {
+            let attached = session.export.is_some();
+            if !attached && preattach_frames >= P9_MAX_PREATTACH_FRAMES {
+                break;
+            }
             let mut len_buf = [0u8; 4];
-            let deadline = Some(
-                std::time::Instant::now()
-                    + std::time::Duration::from_secs(if session.export.is_some() {
-                        3600
-                    } else {
-                        15
-                    }),
-            );
+            let deadline = Some(if attached {
+                Instant::now() + Duration::from_secs(3600)
+            } else {
+                attach_deadline
+            });
             if stream.read_exact_deadline(&mut len_buf, deadline).is_err() {
                 break;
             }
@@ -1481,19 +1838,26 @@ impl P9Server {
             }
             let mut frame = vec![0u8; size];
             frame[0..4].copy_from_slice(&len_buf);
+            let body_deadline = Some(if attached {
+                Instant::now() + Duration::from_secs(30)
+            } else {
+                attach_deadline
+            });
             if stream
-                .read_exact_deadline(
-                    &mut frame[4..],
-                    Some(std::time::Instant::now() + std::time::Duration::from_secs(30)),
-                )
+                .read_exact_deadline(&mut frame[4..], body_deadline)
                 .is_err()
             {
                 break;
             }
+            if !attached {
+                preattach_frames += 1;
+            }
             let mtype = frame[4];
             let tag = u16::from_le_bytes([frame[5], frame[6]]);
 
-            let reply = match session.handle(&self.exports, mtype, tag, &frame[HDR_LEN..]) {
+            let res = session.handle(&self.exports, mtype, tag, &frame[HDR_LEN..]);
+            let attach_failed = mtype == TATTACH && res.is_err();
+            let reply = match res {
                 Ok(w) => w.finish(mtype + 1, tag),
                 Err(errno) => {
                     let mut w = Writer::new(16);
@@ -1501,13 +1865,18 @@ impl P9Server {
                     w.finish(RLERROR, tag)
                 }
             };
-            if stream
-                .write_all_deadline(
-                    &reply,
-                    Some(std::time::Instant::now() + std::time::Duration::from_secs(30)),
-                )
-                .is_err()
-            {
+            if session.export.is_some() {
+                drop(unattached_permit.take());
+            }
+            let write_deadline = Some(if session.export.is_some() {
+                Instant::now() + Duration::from_secs(30)
+            } else {
+                attach_deadline
+            });
+            if stream.write_all_deadline(&reply, write_deadline).is_err() {
+                break;
+            }
+            if attach_failed && session.export.is_none() {
                 break;
             }
         }
@@ -1540,6 +1909,9 @@ struct FidState {
     is_dir: bool,
     file: Option<OpenFidFile>,
     cow_open: bool,
+    can_read: bool,
+    can_write: bool,
+    invalidated: bool,
     dir_entries: Option<Vec<DirCacheEntry>>,
     write_approved: bool,
 }
@@ -1553,6 +1925,32 @@ struct P9ConnSession {
 }
 
 impl P9ConnSession {
+    fn get_valid_fid(&self, fid: u32) -> std::result::Result<&FidState, u32> {
+        let f = self.fids.get(&fid).ok_or(EBADF)?;
+        if f.invalidated {
+            return Err(ENOENT);
+        }
+        Ok(f)
+    }
+
+    fn invalidate_fids_under(&mut self, rel_path: &Path) {
+        if rel_path.as_os_str().is_empty() {
+            return;
+        }
+        for state in self.fids.values_mut() {
+            if state.rel_path.starts_with(rel_path) {
+                state.invalidated = true;
+                state.is_dir = false;
+                state.cow_open = false;
+                state.can_read = false;
+                state.can_write = false;
+                state.file = None;
+                state.dir_entries = None;
+                state.write_approved = false;
+            }
+        }
+    }
+
     fn open_fid_file(
         &self,
         options: &OpenOptions,
@@ -1574,17 +1972,39 @@ impl P9ConnSession {
         bytes: Option<usize>,
         decision: &str,
     ) {
+        let target_str = target_rel.map(|t| format_guest_rel(&exp.guest_path, t));
+        let target_sensitive = target_rel.is_some_and(|t| is_sensitive_path(&t.to_string_lossy()));
+        self.audit_fs_raw(
+            exp,
+            op,
+            rel_path,
+            target_str,
+            target_sensitive,
+            bytes,
+            decision,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn audit_fs_raw(
+        &self,
+        exp: &ExportSpec,
+        op: &str,
+        rel_path: &Path,
+        target_path: Option<String>,
+        target_sensitive: bool,
+        bytes: Option<usize>,
+        decision: &str,
+    ) {
         let Some(mon) = &self.monitor else { return };
         let path_str = format_guest_rel(&exp.guest_path, rel_path);
-        let target_str = target_rel.map(|t| format_guest_rel(&exp.guest_path, t));
-        let sensitive = is_sensitive_path(&rel_path.to_string_lossy())
-            || target_rel.is_some_and(|t| is_sensitive_path(&t.to_string_lossy()));
+        let sensitive = is_sensitive_path(&rel_path.to_string_lossy()) || target_sensitive;
         mon.emit(AuditEvent::FsOp {
             ts_ms: now_unix_ms(),
             mount: exp.guest_path.clone(),
             op: op.to_string(),
             path: path_str,
-            target_path: target_str,
+            target_path,
             bytes,
             sensitive,
             decision: decision.to_string(),
@@ -1599,6 +2019,19 @@ impl P9ConnSession {
         rel_path: &Path,
         target_rel: Option<&Path>,
     ) -> std::result::Result<(), u32> {
+        let target_display = target_rel.map(|t| format_guest_rel(&exp.guest_path, t));
+        let target_sensitive = target_rel.is_some_and(|t| is_sensitive_path(&t.to_string_lossy()));
+        self.gate_fs_write_raw(exp, op, rel_path, target_display, target_sensitive)
+    }
+
+    fn gate_fs_write_raw(
+        &self,
+        exp: &ExportSpec,
+        op: &str,
+        rel_path: &Path,
+        target_display: Option<String>,
+        target_sensitive: bool,
+    ) -> std::result::Result<(), u32> {
         let Some(mon) = &self.monitor else {
             return Ok(());
         };
@@ -1606,8 +2039,9 @@ impl P9ConnSession {
             return Ok(());
         }
         let target_path = format_guest_rel(&exp.guest_path, rel_path);
-        let detail = target_rel
-            .map(|t| format!("{op} -> {}", format_guest_rel(&exp.guest_path, t)))
+        let detail = target_display
+            .as_deref()
+            .map(|t| format!("{op} -> {t}"))
             .or_else(|| Some(op.to_string()));
         let dec = mon.request_approval(
             ApprovalKind::FsWrite,
@@ -1616,7 +2050,15 @@ impl P9ConnSession {
             detail,
         );
         if !dec.is_allowed() {
-            self.audit_fs(exp, op, rel_path, target_rel, None, "deny_user");
+            self.audit_fs_raw(
+                exp,
+                op,
+                rel_path,
+                target_display,
+                target_sensitive,
+                None,
+                "deny_user",
+            );
             return Err(EACCES);
         }
         Ok(())
@@ -1683,18 +2125,35 @@ impl P9ConnSession {
             let _afid = r.u32()?;
             let _uname = r.str()?;
             let aname = r.str()?;
-            let exp = exports.lock().unwrap().get(aname).cloned().ok_or(ENOENT)?;
-            if self
+            let exp = {
+                let map = exports.lock().unwrap();
+                let mut matched = None;
+                for (key, spec) in map.iter() {
+                    if ct_eq(key.as_bytes(), aname.as_bytes()) {
+                        matched = Some(spec.clone());
+                    }
+                }
+                matched
+            }
+            .ok_or(ENOENT)?;
+            let same_session_export = self
                 .export
                 .as_ref()
-                .is_some_and(|current| !Arc::ptr_eq(current, &exp))
-                && !self.fids.is_empty()
-            {
+                .is_some_and(|current| Arc::ptr_eq(current, &exp));
+            if self.export.is_some() && !same_session_export {
                 return Err(EACCES);
             }
             let meta = exp.root.dir_metadata().map_err(io_to_errno)?;
             if !meta.is_dir() {
                 return Err(ENOTDIR);
+            }
+            if !same_session_export
+                && exp
+                    .attach_claimed
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+            {
+                return Err(EACCES);
             }
             let is_cow = exp.cow.is_some();
             self.export = Some(exp);
@@ -1705,6 +2164,9 @@ impl P9ConnSession {
                     is_dir: true,
                     file: None,
                     cow_open: false,
+                    can_read: false,
+                    can_write: false,
+                    invalidated: false,
                     dir_entries: None,
                     write_approved: false,
                 },
@@ -1763,7 +2225,7 @@ impl P9ConnSession {
                 {
                     return Err(EINVAL);
                 }
-                let base = self.fids.get(&fid).ok_or(EBADF)?;
+                let base = self.get_valid_fid(fid)?;
                 let mut cur_rel = base.rel_path.clone();
                 let mut cur_is_dir = base.is_dir;
                 let mut qids: Vec<(u8, u32, u64)> = Vec::with_capacity(nwname);
@@ -1837,6 +2299,9 @@ impl P9ConnSession {
                             is_dir: cur_is_dir,
                             file: None,
                             cow_open: false,
+                            can_read: false,
+                            can_write: false,
+                            invalidated: false,
                             dir_entries: None,
                             write_approved: false,
                         },
@@ -1859,6 +2324,9 @@ impl P9ConnSession {
             TREMOVE => {
                 let fid = r.u32()?;
                 let f = self.fids.remove(&fid).ok_or(EBADF)?;
+                if f.invalidated {
+                    return Err(ENOENT);
+                }
                 if f.rel_path.as_os_str().is_empty() {
                     return Err(EBUSY);
                 }
@@ -1881,14 +2349,13 @@ impl P9ConnSession {
                             .map_err(io_to_errno)?;
                     }
                 }
+                self.invalidate_fids_under(&f.rel_path);
                 self.audit_fs(&exp, "remove", &f.rel_path, None, None, "allow");
                 Ok(Writer::new(HDR_LEN))
             }
             TSTATFS => {
                 let fid = r.u32()?;
-                if !self.fids.contains_key(&fid) {
-                    return Err(EBADF);
-                }
+                self.get_valid_fid(fid)?;
                 let mut w = Writer::new(72);
                 w.u32(V9FS_MAGIC);
                 w.u32(4096);
@@ -1904,15 +2371,15 @@ impl P9ConnSession {
             TLOPEN => {
                 let fid = r.u32()?;
                 let flags = r.u32()?;
-                let rel_path = self.fids.get(&fid).ok_or(EBADF)?.rel_path.clone();
+                let rel_path = self.get_valid_fid(fid)?.rel_path.clone();
                 if let Some(cow) = &exp.cow {
                     let st = cow.lock().unwrap().stat_entry(&exp.root, &rel_path)?;
                     if st.is_file {
                         let acc = flags & O_ACCMODE;
-                        let read = acc != 1;
-                        let write = acc != 0;
+                        let read = acc == 0 || acc == 2;
+                        let write = acc == 1 || acc == 2;
                         let truncate = (flags & O_TRUNC) != 0;
-                        if read {
+                        if read || (write && !truncate) {
                             self.gate_sensitive_read(&exp, &rel_path)?;
                         }
                         if write || truncate {
@@ -1941,6 +2408,8 @@ impl P9ConnSession {
                         f.dir_entries = None;
                         f.file = None;
                         f.cow_open = true;
+                        f.can_read = read;
+                        f.can_write = write;
                         f.write_approved = write || truncate;
                         self.audit_fs(
                             &exp,
@@ -1964,6 +2433,8 @@ impl P9ConnSession {
                     f.dir_entries = None;
                     f.file = None;
                     f.cow_open = false;
+                    f.can_read = false;
+                    f.can_write = false;
                     let mut w = Writer::new(32);
                     w.cow_qid(&st);
                     w.u32(0);
@@ -1974,8 +2445,8 @@ impl P9ConnSession {
 
                 if meta.is_file() {
                     let acc = flags & O_ACCMODE;
-                    let read = acc != 1;
-                    let write = acc != 0;
+                    let read = acc == 0 || acc == 2;
+                    let write = acc == 1 || acc == 2;
                     let truncate = (flags & O_TRUNC) != 0;
                     let append = (flags & O_APPEND) != 0;
                     if read {
@@ -1994,6 +2465,8 @@ impl P9ConnSession {
                     f.dir_entries = None;
                     f.file = Some(file);
                     f.cow_open = false;
+                    f.can_read = read;
+                    f.can_write = write;
                     f.write_approved = write || truncate;
                     self.audit_fs(
                         &exp,
@@ -2015,6 +2488,8 @@ impl P9ConnSession {
                 let f = self.fids.get_mut(&fid).ok_or(EBADF)?;
                 f.is_dir = meta.is_dir();
                 f.dir_entries = None;
+                f.can_read = false;
+                f.can_write = false;
                 let mut w = Writer::new(32);
                 w.qid(&meta, &rel_path);
                 w.u32(0);
@@ -2028,32 +2503,43 @@ impl P9ConnSession {
                 validate_component(name)?;
 
                 let parent_rel = {
-                    let f = self.fids.get(&fid).ok_or(EBADF)?;
+                    let f = self.get_valid_fid(fid)?;
                     if !f.is_dir {
                         return Err(ENOTDIR);
                     }
                     f.rel_path.clone()
                 };
                 let new_rel = parent_rel.join(name);
+                let acc = flags & O_ACCMODE;
+                let read = acc == 0 || acc == 2;
+                let truncate = (flags & O_TRUNC) != 0;
+                let excl = (flags & O_EXCL) != 0;
                 if let Some(cow) = &exp.cow {
                     let existing = cow.lock().unwrap().stat_entry(&exp.root, &new_rel).ok();
-                    if (flags & O_ACCMODE) != 1 && existing.is_some() {
+                    if existing.is_some() && !excl && (read || !truncate) {
                         self.gate_sensitive_read(&exp, &new_rel)?;
                     }
                     self.gate_fs_write(&exp, "create", &new_rel, None)?;
                     let st = {
                         let mut g = cow.lock().unwrap();
-                        g.reserve_entry(&norm_rel_key(&new_rel))?;
+                        let key = norm_rel_key(&new_rel);
+                        g.reserve_entry(&key)?;
+                        g.ensure_dir_ancestors(&exp.root, &key)?;
+                        let staged_mode = if g.image_metadata.is_some() {
+                            mode & 0o7777
+                        } else {
+                            mode & HOST_MODE_MASK
+                        };
                         if existing.is_some() {
-                            if (flags & O_EXCL) != 0 {
+                            if excl {
                                 return Err(EEXIST);
                             }
-                            if (flags & O_TRUNC) != 0 {
+                            if truncate {
                                 g.entries.insert(
-                                    norm_rel_key(&new_rel),
+                                    key,
                                     CowEntry::File {
                                         data: CowFile::default(),
-                                        mode: mode & 0o7777,
+                                        mode: staged_mode,
                                         mtime: now_sec(),
                                     },
                                 );
@@ -2062,10 +2548,10 @@ impl P9ConnSession {
                             }
                         } else {
                             g.entries.insert(
-                                norm_rel_key(&new_rel),
+                                key,
                                 CowEntry::File {
                                     data: CowFile::default(),
-                                    mode: mode & 0o7777,
+                                    mode: staged_mode,
                                     mtime: now_sec(),
                                 },
                             );
@@ -2078,6 +2564,9 @@ impl P9ConnSession {
                     f.is_dir = false;
                     f.file = None;
                     f.cow_open = true;
+                    f.can_read = read;
+                    f.can_write = true;
+                    f.invalidated = false;
                     f.dir_entries = None;
                     f.write_approved = true;
                     let mut w = Writer::new(32);
@@ -2087,18 +2576,18 @@ impl P9ConnSession {
                 }
 
                 let host_path = export_entry(&exp.root, &new_rel)?;
-                if (flags & O_ACCMODE) != 1 {
+                if read {
                     self.gate_sensitive_read(&exp, &new_rel)?;
                 }
                 self.gate_fs_write(&exp, "create", &new_rel, None)?;
 
                 let mut oo = OpenOptions::new();
-                oo.read((flags & O_ACCMODE) != 1)
+                oo.read(read)
                     .write(true)
                     .append((flags & O_APPEND) != 0)
-                    .truncate((flags & O_TRUNC) != 0);
-                configure_open_options(&mut oo, Some(mode & 0o7777));
-                if (flags & O_EXCL) != 0 {
+                    .truncate(truncate);
+                configure_open_options(&mut oo, Some(mode & HOST_MODE_MASK));
+                if excl {
                     oo.create_new(true);
                 } else {
                     oo.create(true);
@@ -2113,6 +2602,9 @@ impl P9ConnSession {
                 f.is_dir = false;
                 f.file = Some(file);
                 f.cow_open = false;
+                f.can_read = read;
+                f.can_write = true;
+                f.invalidated = false;
                 f.dir_entries = None;
                 f.write_approved = true;
 
@@ -2127,7 +2619,7 @@ impl P9ConnSession {
                 let mode = r.u32()?;
                 validate_component(name)?;
                 let parent_rel = {
-                    let f = self.fids.get(&fid).ok_or(EBADF)?;
+                    let f = self.get_valid_fid(fid)?;
                     if !f.is_dir {
                         return Err(ENOTDIR);
                     }
@@ -2138,11 +2630,12 @@ impl P9ConnSession {
                 if let Some(cow) = &exp.cow {
                     let st = {
                         let mut g = cow.lock().unwrap();
-                        g.reserve_entry(&norm_rel_key(&new_rel))?;
+                        let key = norm_rel_key(&new_rel);
+                        g.reserve_entry(&key)?;
+                        g.ensure_dir_ancestors(&exp.root, &key)?;
                         if g.stat_entry(&exp.root, &new_rel).is_ok() {
                             return Err(EEXIST);
                         }
-                        let key = norm_rel_key(&new_rel);
                         if matches!(g.entries.get(&key), Some(CowEntry::Whiteout))
                             || export_entry(&exp.root, &new_rel)
                                 .ok()
@@ -2154,10 +2647,15 @@ impl P9ConnSession {
                             }
                             g.opaque_dirs.insert(key.clone());
                         }
+                        let staged_mode = if g.image_metadata.is_some() {
+                            mode & 0o7777
+                        } else {
+                            mode & HOST_MODE_MASK
+                        };
                         g.entries.insert(
                             key,
                             CowEntry::Dir {
-                                mode: mode & 0o7777,
+                                mode: staged_mode,
                                 mtime: now_sec(),
                             },
                         );
@@ -2173,7 +2671,7 @@ impl P9ConnSession {
                     .root
                     .create_dir(&host_path.rel)
                     .map_err(io_to_errno)?;
-                let _ = set_unix_mode(&host_path, mode & 0o7777);
+                let _ = set_unix_mode(&host_path, mode & HOST_MODE_MASK);
                 let meta = host_path.metadata().map_err(io_to_errno)?;
                 self.audit_fs(&exp, "mkdir", &new_rel, None, None, "allow");
                 let mut w = Writer::new(24);
@@ -2186,26 +2684,37 @@ impl P9ConnSession {
                 let target = r.str()?;
                 validate_component(name)?;
                 let parent_rel = {
-                    let f = self.fids.get(&fid).ok_or(EBADF)?;
+                    let f = self.get_valid_fid(fid)?;
                     if !f.is_dir {
                         return Err(ENOTDIR);
                     }
                     f.rel_path.clone()
                 };
                 let new_rel = parent_rel.join(name);
-                if target.len() > MAX_LINK_BYTES {
-                    return Err(ENOSPC);
-                }
-                self.gate_fs_write(&exp, "symlink", &new_rel, None)?;
+                let new_key = norm_rel_key(&new_rel);
+                let allow_absolute = exp
+                    .cow
+                    .as_ref()
+                    .is_some_and(|cow| cow.lock().unwrap().image_metadata.is_some());
+                validate_symlink_target(&new_key, target, allow_absolute)?;
+                let target_sensitive = is_sensitive_path(target);
+                self.gate_fs_write_raw(
+                    &exp,
+                    "symlink",
+                    &new_rel,
+                    Some(target.to_string()),
+                    target_sensitive,
+                )?;
                 if let Some(cow) = &exp.cow {
                     let st = {
                         let mut g = cow.lock().unwrap();
-                        g.reserve_entry(&norm_rel_key(&new_rel))?;
+                        g.reserve_entry(&new_key)?;
+                        g.ensure_dir_ancestors(&exp.root, &new_key)?;
                         if g.stat_entry(&exp.root, &new_rel).is_ok() {
                             return Err(EEXIST);
                         }
                         g.entries.insert(
-                            norm_rel_key(&new_rel),
+                            new_key,
                             CowEntry::Symlink {
                                 target: target.to_string(),
                                 mtime: now_sec(),
@@ -2213,7 +2722,15 @@ impl P9ConnSession {
                         );
                         g.stat_entry(&exp.root, &new_rel)?
                     };
-                    self.audit_fs(&exp, "symlink", &new_rel, None, None, "allow");
+                    self.audit_fs_raw(
+                        &exp,
+                        "symlink",
+                        &new_rel,
+                        Some(target.to_string()),
+                        target_sensitive,
+                        None,
+                        "allow",
+                    );
                     let mut w = Writer::new(24);
                     w.cow_qid(&st);
                     return Ok(w);
@@ -2221,7 +2738,15 @@ impl P9ConnSession {
                 let host_path = export_entry(&exp.root, &new_rel)?;
                 create_symlink(target, &host_path)?;
                 let meta = host_path.metadata().map_err(io_to_errno)?;
-                self.audit_fs(&exp, "symlink", &new_rel, None, None, "allow");
+                self.audit_fs_raw(
+                    &exp,
+                    "symlink",
+                    &new_rel,
+                    Some(target.to_string()),
+                    target_sensitive,
+                    None,
+                    "allow",
+                );
                 let mut w = Writer::new(24);
                 w.qid(&meta, &new_rel);
                 Ok(w)
@@ -2234,7 +2759,7 @@ impl P9ConnSession {
                 let flags = r.u32()?;
                 validate_component(name)?;
                 let parent_rel = {
-                    let f = self.fids.get(&dfid).ok_or(EBADF)?;
+                    let f = self.get_valid_fid(dfid)?;
                     if !f.is_dir {
                         return Err(ENOTDIR);
                     }
@@ -2267,6 +2792,7 @@ impl P9ConnSession {
                             .map_err(io_to_errno)?;
                     }
                 }
+                self.invalidate_fids_under(&target_rel);
                 self.audit_fs(&exp, op, &target_rel, None, None, "allow");
                 Ok(Writer::new(HDR_LEN))
             }
@@ -2278,8 +2804,8 @@ impl P9ConnSession {
                     let nname = r.str()?;
                     validate_component(oname)?;
                     validate_component(nname)?;
-                    let od = self.fids.get(&odfid).ok_or(EBADF)?;
-                    let nd = self.fids.get(&ndfid).ok_or(EBADF)?;
+                    let od = self.get_valid_fid(odfid)?;
+                    let nd = self.get_valid_fid(ndfid)?;
                     if !od.is_dir || !nd.is_dir {
                         return Err(ENOTDIR);
                     }
@@ -2289,8 +2815,8 @@ impl P9ConnSession {
                     let dfid = r.u32()?;
                     let name = r.str()?;
                     validate_component(name)?;
-                    let f = self.fids.get(&fid).ok_or(EBADF)?;
-                    let d = self.fids.get(&dfid).ok_or(EBADF)?;
+                    let f = self.get_valid_fid(fid)?;
+                    let d = self.get_valid_fid(dfid)?;
                     if !d.is_dir {
                         return Err(ENOTDIR);
                     }
@@ -2301,27 +2827,32 @@ impl P9ConnSession {
                 }
                 self.gate_sensitive_read(&exp, &from_rel)?;
                 self.gate_fs_write(&exp, "rename", &from_rel, Some(&to_rel))?;
-                if let Some(cow) = &exp.cow {
-                    cow.lock()
-                        .unwrap()
-                        .rename_entry(&exp.root, &from_rel, &to_rel)?;
-                    for f in self.fids.values_mut() {
-                        if let Ok(rest) = f.rel_path.strip_prefix(&from_rel) {
-                            f.rel_path = to_rel.join(rest);
-                        }
-                    }
+                let from_is_dir = if let Some(cow) = &exp.cow {
+                    let mut g = cow.lock().unwrap();
+                    let is_dir = g.stat_entry(&exp.root, &from_rel).is_ok_and(|st| st.is_dir);
+                    g.rename_entry(&exp.root, &from_rel, &to_rel)?;
+                    is_dir
                 } else {
                     let from_host = export_entry(&exp.root, &from_rel)?;
                     let to_host = export_entry(&exp.root, &to_rel)?;
+                    let is_dir = from_host.metadata().is_ok_and(|m| m.is_dir());
                     if from_rel != to_rel {
-                        #[cfg(windows)]
-                        if to_host.metadata().is_ok_and(|m| m.is_file()) {
-                            let _ = to_host.root.remove_file(&to_host.rel);
-                        }
                         from_host.rename(&to_host).map_err(io_to_errno)?;
+                    }
+                    is_dir
+                };
+                if from_rel != to_rel {
+                    self.invalidate_fids_under(&to_rel);
+                    if from_is_dir {
+                        self.invalidate_fids_under(&from_rel);
+                    } else {
                         for f in self.fids.values_mut() {
-                            if let Ok(rest) = f.rel_path.strip_prefix(&from_rel) {
+                            if !f.invalidated
+                                && let Ok(rest) = f.rel_path.strip_prefix(&from_rel)
+                            {
                                 f.rel_path = to_rel.join(rest);
+                                f.dir_entries = None;
+                                f.write_approved = false;
                             }
                         }
                     }
@@ -2331,7 +2862,7 @@ impl P9ConnSession {
             }
             TREADLINK => {
                 let fid = r.u32()?;
-                let f = self.fids.get(&fid).ok_or(EBADF)?;
+                let f = self.get_valid_fid(fid)?;
                 let target = if let Some(cow) = &exp.cow {
                     cow.lock().unwrap().read_link(&exp.root, &f.rel_path)?
                 } else {
@@ -2350,7 +2881,7 @@ impl P9ConnSession {
             TGETATTR => {
                 let fid = r.u32()?;
                 let _mask = r.u64()?;
-                let f = self.fids.get(&fid).ok_or(EBADF)?;
+                let f = self.get_valid_fid(fid)?;
                 if let Some(cow) = &exp.cow {
                     let st = cow.lock().unwrap().stat_entry(&exp.root, &f.rel_path)?;
                     let mut w = Writer::new(160);
@@ -2428,7 +2959,7 @@ impl P9ConnSession {
                 let _ms = r.u64()?;
                 let _mn = r.u64()?;
                 let (rel_path, already_approved) = {
-                    let f = self.fids.get(&fid).ok_or(EBADF)?;
+                    let f = self.get_valid_fid(fid)?;
                     (f.rel_path.clone(), f.write_approved)
                 };
                 if (valid & 9) != 0 && !already_approved {
@@ -2442,7 +2973,12 @@ impl P9ConnSession {
                 if let Some(cow) = &exp.cow {
                     let mut g = cow.lock().unwrap();
                     let new_size = ((valid & 8) != 0).then_some(size);
-                    let new_mode = ((valid & 1) != 0).then_some(mode & 0o7777);
+                    let mode_mask = if g.image_metadata.is_some() {
+                        0o7777
+                    } else {
+                        HOST_MODE_MASK
+                    };
+                    let new_mode = ((valid & 1) != 0).then_some(mode & mode_mask);
                     if new_size.is_some() || new_mode.is_some() {
                         let stat = g.stat_entry(&exp.root, &rel_path)?;
                         if new_size.is_some() || stat.is_file {
@@ -2459,9 +2995,11 @@ impl P9ConnSession {
                         } else if stat.is_dir
                             && let Some(mode) = new_mode
                         {
-                            g.reserve_entry(&norm_rel_key(&rel_path))?;
+                            let key = norm_rel_key(&rel_path);
+                            g.reserve_entry(&key)?;
+                            g.ensure_dir_ancestors(&exp.root, &key)?;
                             g.entries.insert(
-                                norm_rel_key(&rel_path),
+                                key,
                                 CowEntry::Dir {
                                     mode,
                                     mtime: now_sec(),
@@ -2470,10 +3008,10 @@ impl P9ConnSession {
                         }
                     }
                 } else {
-                    let f = self.fids.get(&fid).ok_or(EBADF)?;
+                    let f = self.get_valid_fid(fid)?;
                     let host_path = export_entry(&exp.root, &f.rel_path)?;
                     if (valid & 1) != 0 {
-                        set_unix_mode(&host_path, mode & 0o7777)?;
+                        set_unix_mode(&host_path, mode & HOST_MODE_MASK)?;
                     }
                     if (valid & 8) != 0 {
                         if let Some(file) = &f.file {
@@ -2507,6 +3045,9 @@ impl P9ConnSession {
                     }
                 }
                 let f = self.fids.get_mut(&fid).ok_or(EBADF)?;
+                if f.invalidated {
+                    return Err(ENOENT);
+                }
                 if !f.is_dir {
                     return Err(ENOTDIR);
                 }
@@ -2559,7 +3100,7 @@ impl P9ConnSession {
                             .read_dir(&host_path.rel)
                             .map_err(io_to_errno)?
                         {
-                            if entries.len() >= MAX_ENTRIES {
+                            if entries.len() >= MAX_READDIR_ENTRIES {
                                 return Err(ENOSPC);
                             }
                             let Ok(dent) = dent else { continue };
@@ -2619,17 +3160,23 @@ impl P9ConnSession {
                 let req_count = r.u32()? as usize;
                 let count = req_count.min((self.msize as usize).saturating_sub(HDR_LEN + 4));
                 let f = self.fids.get(&fid).ok_or(EBADF)?;
+                if f.is_dir {
+                    return Err(EISDIR);
+                }
+                if f.invalidated || !f.can_read {
+                    return Err(EBADF);
+                }
                 let mut buf = vec![0u8; count];
                 let n = if let Some(cow) = &exp.cow {
                     if !f.cow_open {
-                        return Err(if f.is_dir { EISDIR } else { EBADF });
+                        return Err(EBADF);
                     }
                     cow.lock()
                         .unwrap()
                         .read_at(&exp.root, &f.rel_path, offset, &mut buf)?
                 } else {
                     let Some(file) = &f.file else {
-                        return Err(if f.is_dir { EISDIR } else { EBADF });
+                        return Err(EBADF);
                     };
                     file_read_at(file, &mut buf, offset).map_err(io_to_errno)?
                 };
@@ -2645,6 +3192,18 @@ impl P9ConnSession {
                 let data = r.bytes(count)?;
                 let (rel_path, write_approved) = {
                     let f = self.fids.get(&fid).ok_or(EBADF)?;
+                    if f.is_dir {
+                        return Err(EISDIR);
+                    }
+                    if f.invalidated || !f.can_write {
+                        return Err(EBADF);
+                    }
+                    if exp.cow.is_some() && !f.cow_open {
+                        return Err(EBADF);
+                    }
+                    if exp.cow.is_none() && f.file.is_none() {
+                        return Err(EBADF);
+                    }
                     (f.rel_path.clone(), f.write_approved)
                 };
                 if !write_approved {
@@ -2655,8 +3214,8 @@ impl P9ConnSession {
                 }
                 if let Some(cow) = &exp.cow {
                     let f = self.fids.get(&fid).ok_or(EBADF)?;
-                    if !f.cow_open {
-                        return Err(if f.is_dir { EISDIR } else { EBADF });
+                    if f.invalidated || !f.can_write || !f.cow_open {
+                        return Err(EBADF);
                     }
                     cow.lock().unwrap().edit_file(
                         &exp.root,
@@ -2675,7 +3234,7 @@ impl P9ConnSession {
                 }
                 let f = self.fids.get(&fid).ok_or(EBADF)?;
                 let Some(file) = &f.file else {
-                    return Err(if f.is_dir { EISDIR } else { EBADF });
+                    return Err(EBADF);
                 };
                 let n = file_write_at(file, data, offset).map_err(io_to_errno)?;
                 self.audit_fs(&exp, "write", &rel_path, None, Some(n), "allow");
@@ -2685,7 +3244,7 @@ impl P9ConnSession {
             }
             TFSYNC => {
                 let fid = r.u32()?;
-                let f = self.fids.get(&fid).ok_or(EBADF)?;
+                let f = self.get_valid_fid(fid)?;
                 if let Some(file) = &f.file {
                     file.sync_all().map_err(io_to_errno)?;
                 }
@@ -2693,18 +3252,14 @@ impl P9ConnSession {
             }
             TLOCK => {
                 let fid = r.u32()?;
-                if !self.fids.contains_key(&fid) {
-                    return Err(EBADF);
-                }
+                self.get_valid_fid(fid)?;
                 let mut w = Writer::new(12);
                 w.u8(0); // P9_LOCK_SUCCESS
                 Ok(w)
             }
             TGETLOCK => {
                 let fid = r.u32()?;
-                if !self.fids.contains_key(&fid) {
-                    return Err(EBADF);
-                }
+                self.get_valid_fid(fid)?;
                 let _ty = r.u8()?;
                 let start = r.u64()?;
                 let len = r.u64()?;
@@ -2723,6 +3278,17 @@ impl P9ConnSession {
     }
 }
 
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 fn format_guest_rel(mount_root: &str, rel: &Path) -> String {
     let base = mount_root.trim_end_matches('/');
     let rel_s = rel.to_string_lossy().replace('\\', "/");
@@ -2737,6 +3303,22 @@ fn format_guest_rel(mount_root: &str, rel: &Path) -> String {
     }
 }
 
+fn is_reserved_windows_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    if stem.eq_ignore_ascii_case("CON")
+        || stem.eq_ignore_ascii_case("PRN")
+        || stem.eq_ignore_ascii_case("AUX")
+        || stem.eq_ignore_ascii_case("NUL")
+    {
+        return true;
+    }
+    let b = stem.as_bytes();
+    b.len() == 4
+        && b[3].is_ascii_digit()
+        && b[3] != b'0'
+        && (b[..3].eq_ignore_ascii_case(b"COM") || b[..3].eq_ignore_ascii_case(b"LPT"))
+}
+
 fn validate_component(name: &str) -> std::result::Result<(), u32> {
     if name.is_empty()
         || name.len() > 255
@@ -2745,6 +3327,9 @@ fn validate_component(name: &str) -> std::result::Result<(), u32> {
         || name.contains('/')
         || name.contains('\\')
         || name.contains('\0')
+        || name.ends_with(' ')
+        || name.ends_with('.')
+        || is_reserved_windows_name(name)
     {
         return Err(EINVAL);
     }
@@ -2793,17 +3378,26 @@ impl EntryPath {
 }
 
 fn export_entry(root: &Arc<Dir>, rel: &Path) -> std::result::Result<EntryPath, u32> {
-    if !rel.components().all(|c| matches!(c, Component::Normal(_))) {
-        return Err(EINVAL);
+    let mut components = Vec::new();
+    for c in rel.components() {
+        match c {
+            Component::Normal(seg) => components.push(seg),
+            _ => return Err(EINVAL),
+        }
     }
-    Ok(EntryPath::new(
-        root,
-        if rel.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            rel
-        },
-    ))
+    let Some((leaf, parents)) = components.split_last() else {
+        return Ok(EntryPath::new(root, Path::new(".")));
+    };
+    let mut cur = root.clone();
+    for parent in parents {
+        let next = cur.open_dir_nofollow(parent).map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => ENOENT,
+            io::ErrorKind::PermissionDenied => EACCES,
+            _ => ENOTDIR,
+        })?;
+        cur = Arc::new(next);
+    }
+    Ok(EntryPath::new(&cur, Path::new(leaf)))
 }
 
 fn file_read_at(file: &File, dst: &mut [u8], offset: u64) -> io::Result<usize> {
@@ -2838,7 +3432,7 @@ fn configure_open_options(oo: &mut OpenOptions, mode: Option<u32>) {
     {
         use cap_tempfile::cap_std::fs::OpenOptionsExt;
         if let Some(m) = mode {
-            oo.mode(m);
+            oo.mode(m & HOST_MODE_MASK);
         }
         oo.custom_flags(libc::O_NONBLOCK);
     }
@@ -2900,7 +3494,7 @@ fn set_handle_mode(file: &File, mode: u32) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(mode))
+        file.set_permissions(fs::Permissions::from_mode(mode & HOST_MODE_MASK))
     }
     #[cfg(not(unix))]
     {
@@ -2910,19 +3504,12 @@ fn set_handle_mode(file: &File, mode: u32) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-fn set_unix_mode(path: &EntryPath, mode: u32) -> std::result::Result<(), u32> {
-    use std::ffi::{CString, OsStr};
+fn set_unix_mode_at(dir: &Dir, leaf: &std::ffi::OsStr, mode: u32) -> std::result::Result<(), u32> {
+    use std::ffi::CString;
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
 
-    let parent = path.rel.parent().filter(|p| !p.as_os_str().is_empty());
-    let dir = path
-        .root
-        .open_dir(parent.unwrap_or(Path::new(".")))
-        .map_err(io_to_errno)?;
-    let leaf = path.rel.file_name().unwrap_or(OsStr::new("."));
     let leaf = CString::new(leaf.as_bytes()).map_err(|_| EINVAL)?;
-
     // libc implements no-follow chmod on Linux even when the target is mode 000.
     // SAFETY: dir pins the resolved parent and leaf is a single NUL-terminated component.
     #[allow(clippy::unnecessary_cast)] // mode_t has different widths across Unix targets.
@@ -2930,7 +3517,7 @@ fn set_unix_mode(path: &EntryPath, mode: u32) -> std::result::Result<(), u32> {
         libc::fchmodat(
             dir.as_raw_fd(),
             leaf.as_ptr(),
-            mode as libc::mode_t,
+            (mode & HOST_MODE_MASK) as libc::mode_t,
             libc::AT_SYMLINK_NOFOLLOW,
         )
     };
@@ -2938,6 +3525,27 @@ fn set_unix_mode(path: &EntryPath, mode: u32) -> std::result::Result<(), u32> {
         Ok(())
     } else {
         Err(io_to_errno(io::Error::last_os_error()))
+    }
+}
+
+#[cfg(unix)]
+fn set_unix_mode(path: &EntryPath, mode: u32) -> std::result::Result<(), u32> {
+    use std::ffi::OsStr;
+
+    let leaf = path.rel.file_name().unwrap_or(OsStr::new("."));
+    if let Some(parent) = path.rel.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let mut cur = path.root.clone();
+        for comp in parent.components() {
+            match comp {
+                Component::Normal(seg) => {
+                    cur = Arc::new(cur.open_dir_nofollow(seg).map_err(io_to_errno)?);
+                }
+                _ => return Err(EINVAL),
+            }
+        }
+        set_unix_mode_at(&cur, leaf, mode)
+    } else {
+        set_unix_mode_at(&path.root, leaf, mode)
     }
 }
 
@@ -3448,6 +4056,601 @@ mod tests {
                     Path::new("alias")
                 )
                 .is_err()
+        );
+        Ok(())
+    }
+
+    fn test_session(monitor: Option<Arc<Monitor>>) -> P9ConnSession {
+        P9ConnSession {
+            open_files: Arc::default(),
+            msize: DEFAULT_MSIZE,
+            export: None,
+            fids: HashMap::new(),
+            monitor,
+        }
+    }
+
+    fn p9_attach(
+        session: &mut P9ConnSession,
+        exports: &Mutex<HashMap<String, Arc<ExportSpec>>>,
+        fid: u32,
+        aname: &str,
+    ) -> std::result::Result<Writer, u32> {
+        let mut w = Writer::new(64);
+        w.u32(fid);
+        w.u32(u32::MAX);
+        w.str("user");
+        w.str(aname);
+        session.handle(exports, TATTACH, 1, &w.buf[HDR_LEN..])
+    }
+
+    fn p9_walk(
+        session: &mut P9ConnSession,
+        exports: &Mutex<HashMap<String, Arc<ExportSpec>>>,
+        fid: u32,
+        newfid: u32,
+        names: &[&str],
+    ) -> std::result::Result<Writer, u32> {
+        let mut w = Writer::new(64);
+        w.u32(fid);
+        w.u32(newfid);
+        w.u16(names.len() as u16);
+        for name in names {
+            w.str(name);
+        }
+        session.handle(exports, TWALK, 1, &w.buf[HDR_LEN..])
+    }
+
+    fn p9_lopen(
+        session: &mut P9ConnSession,
+        exports: &Mutex<HashMap<String, Arc<ExportSpec>>>,
+        fid: u32,
+        flags: u32,
+    ) -> std::result::Result<Writer, u32> {
+        let mut w = Writer::new(32);
+        w.u32(fid);
+        w.u32(flags);
+        session.handle(exports, TLOPEN, 1, &w.buf[HDR_LEN..])
+    }
+
+    fn p9_lcreate(
+        session: &mut P9ConnSession,
+        exports: &Mutex<HashMap<String, Arc<ExportSpec>>>,
+        fid: u32,
+        name: &str,
+        flags: u32,
+        mode: u32,
+    ) -> std::result::Result<Writer, u32> {
+        let mut w = Writer::new(64);
+        w.u32(fid);
+        w.str(name);
+        w.u32(flags);
+        w.u32(mode);
+        w.u32(0); // gid
+        session.handle(exports, TLCREATE, 1, &w.buf[HDR_LEN..])
+    }
+
+    fn p9_mkdir(
+        session: &mut P9ConnSession,
+        exports: &Mutex<HashMap<String, Arc<ExportSpec>>>,
+        fid: u32,
+        name: &str,
+        mode: u32,
+    ) -> std::result::Result<Writer, u32> {
+        let mut w = Writer::new(64);
+        w.u32(fid);
+        w.str(name);
+        w.u32(mode);
+        w.u32(0); // gid
+        session.handle(exports, TMKDIR, 1, &w.buf[HDR_LEN..])
+    }
+
+    fn p9_symlink(
+        session: &mut P9ConnSession,
+        exports: &Mutex<HashMap<String, Arc<ExportSpec>>>,
+        fid: u32,
+        name: &str,
+        target: &str,
+    ) -> std::result::Result<Writer, u32> {
+        let mut w = Writer::new(64);
+        w.u32(fid);
+        w.str(name);
+        w.str(target);
+        w.u32(0); // gid
+        session.handle(exports, TSYMLINK, 1, &w.buf[HDR_LEN..])
+    }
+
+    fn p9_unlinkat(
+        session: &mut P9ConnSession,
+        exports: &Mutex<HashMap<String, Arc<ExportSpec>>>,
+        dfid: u32,
+        name: &str,
+        flags: u32,
+    ) -> std::result::Result<Writer, u32> {
+        let mut w = Writer::new(64);
+        w.u32(dfid);
+        w.str(name);
+        w.u32(flags);
+        session.handle(exports, TUNLINKAT, 1, &w.buf[HDR_LEN..])
+    }
+
+    fn p9_renameat(
+        session: &mut P9ConnSession,
+        exports: &Mutex<HashMap<String, Arc<ExportSpec>>>,
+        odfid: u32,
+        oname: &str,
+        ndfid: u32,
+        nname: &str,
+    ) -> std::result::Result<Writer, u32> {
+        let mut w = Writer::new(64);
+        w.u32(odfid);
+        w.str(oname);
+        w.u32(ndfid);
+        w.str(nname);
+        session.handle(exports, TRENAMEAT, 1, &w.buf[HDR_LEN..])
+    }
+
+    fn p9_read(
+        session: &mut P9ConnSession,
+        exports: &Mutex<HashMap<String, Arc<ExportSpec>>>,
+        fid: u32,
+        offset: u64,
+        count: u32,
+    ) -> std::result::Result<Vec<u8>, u32> {
+        let mut w = Writer::new(32);
+        w.u32(fid);
+        w.u64(offset);
+        w.u32(count);
+        let reply = session.handle(exports, TREAD, 1, &w.buf[HDR_LEN..])?;
+        let mut r = Reader::new(&reply.buf[HDR_LEN..]);
+        let n = r.u32()? as usize;
+        Ok(r.bytes(n)?.to_vec())
+    }
+
+    fn p9_write(
+        session: &mut P9ConnSession,
+        exports: &Mutex<HashMap<String, Arc<ExportSpec>>>,
+        fid: u32,
+        offset: u64,
+        data: &[u8],
+    ) -> std::result::Result<u32, u32> {
+        let mut w = Writer::new(32 + data.len());
+        w.u32(fid);
+        w.u64(offset);
+        w.u32(data.len() as u32);
+        w.bytes(data);
+        let reply = session.handle(exports, TWRITE, 1, &w.buf[HDR_LEN..])?;
+        let mut r = Reader::new(&reply.buf[HDR_LEN..]);
+        r.u32()
+    }
+
+    fn p9_clunk(
+        session: &mut P9ConnSession,
+        exports: &Mutex<HashMap<String, Arc<ExportSpec>>>,
+        fid: u32,
+    ) -> std::result::Result<Writer, u32> {
+        let mut w = Writer::new(16);
+        w.u32(fid);
+        session.handle(exports, TCLUNK, 1, &w.buf[HDR_LEN..])
+    }
+
+    #[test]
+    fn recreated_opaque_directory_reports_removed_host_descendants_and_cleans_readonly_backups()
+    -> Result<()> {
+        let host = tempfile::tempdir()?;
+        fs::create_dir_all(host.path().join("src/nested"))?;
+        fs::write(host.path().join("src/a.txt"), b"alpha")?;
+        fs::write(host.path().join("src/keep.txt"), b"identical")?;
+        fs::write(host.path().join("src/nested/b.txt"), b"beta")?;
+
+        fs::create_dir_all(host.path().join("ro_dir/sub"))?;
+        fs::write(host.path().join("ro_dir/sub/file.txt"), b"locked")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(
+                host.path().join("ro_dir/sub"),
+                fs::Permissions::from_mode(0o555),
+            )?;
+            fs::set_permissions(
+                host.path().join("ro_dir"),
+                fs::Permissions::from_mode(0o555),
+            )?;
+        }
+
+        let root = Arc::new(Dir::open_ambient_dir(
+            host.path(),
+            cap_tempfile::ambient_authority(),
+        )?);
+        let mut layer = CowLayer::default();
+        // Simulate `rm -rf src && mkdir src`, recreating `src/keep.txt` identically.
+        layer.entries.insert("src".into(), CowEntry::Whiteout);
+        layer.opaque_dirs.insert("src".into());
+        layer.entries.insert(
+            "src".into(),
+            CowEntry::Dir {
+                mode: 0o755,
+                mtime: 0,
+            },
+        );
+        let mut keep_data = CowFile::default();
+        keep_data
+            .write_at(0, b"identical", WORKSPACE_BLOCK_LIMIT)
+            .unwrap();
+        layer.entries.insert(
+            "src/keep.txt".into(),
+            CowEntry::File {
+                data: keep_data,
+                mode: 0o644,
+                mtime: 0,
+            },
+        );
+        // Whiteout a read-only host directory tree as well.
+        layer.entries.insert("ro_dir".into(), CowEntry::Whiteout);
+
+        let diff = layer.diff(Some(&root), "/work");
+        assert!(!diff.is_empty());
+        assert!(diff.created.is_empty(), "{diff:?}");
+        assert!(diff.modified.is_empty(), "{diff:?}");
+        for expected in [
+            "ro_dir",
+            "ro_dir/sub",
+            "ro_dir/sub/file.txt",
+            "src/a.txt",
+            "src/nested",
+            "src/nested/b.txt",
+        ] {
+            assert!(
+                diff.deleted.iter().any(|p| p == expected),
+                "missing {expected} in {diff:?}"
+            );
+        }
+        assert!(
+            !diff.deleted.iter().any(|p| p == "src/keep.txt"),
+            "identically recreated file should not appear deleted: {diff:?}"
+        );
+
+        let committed = layer.commit(&root, "/work")?;
+        assert_eq!(committed, diff);
+        assert!(!host.path().join("src/a.txt").exists());
+        assert!(!host.path().join("src/nested").exists());
+        assert_eq!(fs::read(host.path().join("src/keep.txt"))?, b"identical");
+        assert!(!host.path().join("ro_dir").exists());
+        // No leaked scratch tempdirs should remain inside host root.
+        let top_entries: Vec<String> = fs::read_dir(host.path())?
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(top_entries, vec!["src"]);
+        Ok(())
+    }
+
+    #[test]
+    fn cow_open_modes_enforce_read_write_flags_and_sensitive_copy_up_gate() -> Result<()> {
+        use crate::monitor::{ApprovalDecision, MonitorConfig, PauseController};
+
+        let host = tempfile::tempdir()?;
+        fs::write(host.path().join(".env"), b"SECRET=123\n")?;
+        fs::write(host.path().join("plain.txt"), b"hello")?;
+
+        let requested = Arc::new(Mutex::new(Vec::<String>::new()));
+        let req_clone = requested.clone();
+        let monitor = Monitor::new(
+            MonitorConfig {
+                ask_sensitive_read: true,
+                ask_fs_write: false,
+                approval_callback: Some(Arc::new(move |req| {
+                    req_clone.lock().unwrap().push(req.target.clone());
+                    ApprovalDecision::DenyOnce
+                })),
+                ..MonitorConfig::default()
+            },
+            PauseController::new(wasmtime::Engine::default()),
+        );
+
+        let vsock = VsockHost::new(Arc::new(|| {}));
+        let server = P9Server::attach(&vsock, Some(monitor.clone()));
+        let export =
+            server.add_export_with_cow(host.path(), "/work", false, Some(CowLayer::default()))?;
+
+        let mut session = test_session(Some(monitor));
+        p9_attach(&mut session, &server.exports, 1, &export.name).unwrap();
+
+        // Non-truncating O_WRONLY open on a sensitive file must trigger gate_sensitive_read.
+        p9_walk(&mut session, &server.exports, 1, 2, &[".env"]).unwrap();
+        assert_eq!(
+            p9_lopen(&mut session, &server.exports, 2, 1).err(),
+            Some(EACCES)
+        );
+        assert_eq!(requested.lock().unwrap().as_slice(), &["/work/.env"]);
+
+        // O_WRONLY open on a normal file allows TWRITE and forbids TREAD with EBADF.
+        p9_walk(&mut session, &server.exports, 1, 3, &["plain.txt"]).unwrap();
+        p9_lopen(&mut session, &server.exports, 3, 1).unwrap();
+        assert_eq!(p9_read(&mut session, &server.exports, 3, 0, 16), Err(EBADF));
+        assert_eq!(p9_write(&mut session, &server.exports, 3, 5, b"!"), Ok(1));
+
+        // O_RDONLY open allows TREAD and forbids TWRITE with EBADF.
+        p9_walk(&mut session, &server.exports, 1, 4, &["plain.txt"]).unwrap();
+        p9_lopen(&mut session, &server.exports, 4, 0).unwrap();
+        assert_eq!(
+            p9_read(&mut session, &server.exports, 4, 0, 16),
+            Ok(b"hello!".to_vec())
+        );
+        assert_eq!(
+            p9_write(&mut session, &server.exports, 4, 0, b"x"),
+            Err(EBADF)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unlinking_or_renaming_directory_invalidates_stale_directory_fids() -> Result<()> {
+        let host = tempfile::tempdir()?;
+        fs::create_dir(host.path().join("sub"))?;
+        fs::create_dir(host.path().join("target_dir"))?;
+        fs::create_dir(host.path().join("move_me"))?;
+
+        let vsock = VsockHost::new(Arc::new(|| {}));
+        let server = P9Server::attach(&vsock, None);
+        let export =
+            server.add_export_with_cow(host.path(), "/work", false, Some(CowLayer::default()))?;
+
+        let mut session = test_session(None);
+        p9_attach(&mut session, &server.exports, 1, &export.name).unwrap();
+
+        // Hold a directory FID on `sub`, unlink `sub`, replace `sub` with a symlink, and ensure
+        // the stale directory FID cannot create children.
+        p9_walk(&mut session, &server.exports, 1, 2, &["sub"]).unwrap();
+        p9_unlinkat(&mut session, &server.exports, 1, "sub", AT_REMOVEDIR).unwrap();
+        p9_symlink(&mut session, &server.exports, 1, "sub", "target_dir").unwrap();
+        assert_eq!(
+            p9_lcreate(&mut session, &server.exports, 2, "child", 2, 0o644).err(),
+            Some(ENOENT)
+        );
+        p9_clunk(&mut session, &server.exports, 2).unwrap();
+
+        // Moving a directory invalidates open directory FIDs pointing to it.
+        p9_walk(&mut session, &server.exports, 1, 3, &["move_me"]).unwrap();
+        p9_renameat(&mut session, &server.exports, 1, "move_me", 1, "moved").unwrap();
+        assert_eq!(
+            p9_lcreate(&mut session, &server.exports, 3, "child", 2, 0o644).err(),
+            Some(ENOENT)
+        );
+        p9_clunk(&mut session, &server.exports, 3).unwrap();
+
+        // Symlink target is surfaced in WorkspaceDiff without breaking public struct fields.
+        let diff = server.diff_workspace("/work")?;
+        assert!(
+            diff.modified.iter().any(|e| e == "sub -> target_dir"),
+            "{diff:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cow_overlay_rejects_non_directory_ancestors_and_escaping_symlinks() -> Result<()> {
+        // Deserialization rejects non-directory ancestors in CowLayer.
+        let bad_ancestor = serde_json::json!({
+            "entries": {
+                "sub": { "Symlink": { "target": "real", "mtime": 0 } },
+                "sub/file": { "File": { "data": [], "mode": 420, "mtime": 0 } }
+            },
+            "opaque_dirs": [],
+            "discard_gen": 0
+        });
+        assert!(serde_json::from_value::<CowLayer>(bad_ancestor).is_err());
+
+        // Deserialization rejects symlink targets escaping mount root via `..`.
+        let bad_link = serde_json::json!({
+            "entries": {
+                "a/escape": { "Symlink": { "target": "../../outside", "mtime": 0 } }
+            },
+            "opaque_dirs": [],
+            "discard_gen": 0
+        });
+        assert!(serde_json::from_value::<CowLayer>(bad_link).is_err());
+
+        // Valid relative symlink staying inside the mount root is accepted.
+        let ok_link = serde_json::json!({
+            "entries": {
+                "a/ok": { "Symlink": { "target": "../sibling", "mtime": 0 } }
+            },
+            "opaque_dirs": [],
+            "discard_gen": 0
+        });
+        assert!(serde_json::from_value::<CowLayer>(ok_link).is_ok());
+
+        // Live TSYMLINK rejects escaping relative and absolute targets on normal workspaces.
+        let host = tempfile::tempdir()?;
+        let vsock = VsockHost::new(Arc::new(|| {}));
+        let server = P9Server::attach(&vsock, None);
+        let export =
+            server.add_export_with_cow(host.path(), "/work", false, Some(CowLayer::default()))?;
+        let mut session = test_session(None);
+        p9_attach(&mut session, &server.exports, 1, &export.name).unwrap();
+        assert_eq!(
+            p9_symlink(&mut session, &server.exports, 1, "esc1", "../outside").err(),
+            Some(EACCES)
+        );
+        assert_eq!(
+            p9_symlink(&mut session, &server.exports, 1, "esc2", "/etc/passwd").err(),
+            Some(EACCES)
+        );
+        p9_symlink(&mut session, &server.exports, 1, "safe", "nested/file").unwrap();
+        Ok(())
+    }
+
+    #[test]
+    fn validate_component_rejects_trailing_whitespace_dots_and_reserved_names() {
+        for bad in [
+            "", ".", "..", "a/b", "a\\b", "a\0b", ".env ", ".env.", "file ", "file.", "CON",
+            "con.txt", "PRN", "AUX.env", "nul", "COM1", "com9.log", "LPT1", "lpt9.bin",
+        ] {
+            assert_eq!(
+                validate_component(bad),
+                Err(EINVAL),
+                "should reject {bad:?}"
+            );
+        }
+        for ok in [
+            ".env",
+            ".gitignore",
+            "file.txt",
+            "console",
+            "COM0",
+            "LPT0",
+            "COM10",
+            "null",
+        ] {
+            assert!(validate_component(ok).is_ok(), "should accept {ok:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_writes_and_cow_commits_strip_setuid_and_setgid_bits() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let host = tempfile::tempdir()?;
+        let vsock = VsockHost::new(Arc::new(|| {}));
+        let server = P9Server::attach(&vsock, None);
+
+        // 1. :rw mount strips S_ISUID / S_ISGID on create, mkdir, and chmod.
+        let rw_dir = host.path().join("rw");
+        fs::create_dir(&rw_dir)?;
+        let rw_exp = server.add_export(&rw_dir, "/rw", false)?;
+        let mut rw_session = test_session(None);
+        p9_attach(&mut rw_session, &server.exports, 1, &rw_exp.name).unwrap();
+        p9_lcreate(&mut rw_session, &server.exports, 1, "suid_bin", 2, 0o6755).unwrap();
+        let rw_file_mode = fs::metadata(rw_dir.join("suid_bin"))?.permissions().mode();
+        assert_eq!(rw_file_mode & 0o6000, 0);
+        assert_eq!(rw_file_mode & 0o700, 0o700);
+
+        p9_walk(&mut rw_session, &server.exports, 1, 2, &[]).ok();
+        p9_attach(&mut rw_session, &server.exports, 10, &rw_exp.name).unwrap();
+        p9_mkdir(&mut rw_session, &server.exports, 10, "sgid_dir", 0o2755).unwrap();
+        let rw_dir_mode = fs::metadata(rw_dir.join("sgid_dir"))?.permissions().mode();
+        assert_eq!(rw_dir_mode & 0o6000, 0);
+
+        // 2. :cow commit strips S_ISUID / S_ISGID on staged files and directories.
+        let cow_dir = host.path().join("cow");
+        fs::create_dir(&cow_dir)?;
+        let cow_root = Arc::new(Dir::open_ambient_dir(
+            &cow_dir,
+            cap_tempfile::ambient_authority(),
+        )?);
+        let mut layer = CowLayer::default();
+        layer.entries.insert(
+            "bin_dir".into(),
+            CowEntry::Dir {
+                mode: 0o2755,
+                mtime: 0,
+            },
+        );
+        layer.entries.insert(
+            "bin_dir/tool".into(),
+            CowEntry::File {
+                data: CowFile::default(),
+                mode: 0o6755,
+                mtime: 0,
+            },
+        );
+        layer.commit(&cow_root, "/cow")?;
+        assert_eq!(
+            fs::metadata(cow_dir.join("bin_dir"))?.permissions().mode() & 0o6000,
+            0
+        );
+        assert_eq!(
+            fs::metadata(cow_dir.join("bin_dir/tool"))?
+                .permissions()
+                .mode()
+                & 0o6777,
+            0o0755
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn readdir_handles_directories_larger_than_cow_entry_cap() -> Result<()> {
+        let host = tempfile::tempdir()?;
+        let total_files = MAX_ENTRIES + 64;
+        for i in 0..total_files {
+            fs::write(host.path().join(format!("f{i:04}")), b"")?;
+        }
+
+        let vsock = VsockHost::new(Arc::new(|| {}));
+        let server = P9Server::attach(&vsock, None);
+        let rw_exp = server.add_export(host.path(), "/rw", true)?;
+        let cow_exp =
+            server.add_export_with_cow(host.path(), "/cow", false, Some(CowLayer::default()))?;
+
+        for exp in [rw_exp, cow_exp] {
+            let mut session = test_session(None);
+            p9_attach(&mut session, &server.exports, 1, &exp.name).unwrap();
+            let mut offset = 0u64;
+            let mut seen = 0usize;
+            loop {
+                let mut w = Writer::new(32);
+                w.u32(1);
+                w.u64(offset);
+                w.u32(65536);
+                let reply = session
+                    .handle(&server.exports, TREADDIR, 1, &w.buf[HDR_LEN..])
+                    .unwrap();
+                let mut r = Reader::new(&reply.buf[HDR_LEN..]);
+                let count = r.u32().unwrap() as usize;
+                if count == 0 {
+                    break;
+                }
+                let data = r.bytes(count).unwrap();
+                let mut dr = Reader::new(data);
+                while dr.p < data.len() {
+                    let _qt = dr.u8().unwrap();
+                    let _ver = dr.u32().unwrap();
+                    let _ino = dr.u64().unwrap();
+                    offset = dr.u64().unwrap();
+                    let _dt = dr.u8().unwrap();
+                    let _name = dr.str().unwrap();
+                    seen += 1;
+                }
+            }
+            // `.` and `..` plus all files in the directory
+            assert_eq!(seen, total_files + 2);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn export_names_use_random_tokens_and_reject_duplicate_attach() -> Result<()> {
+        let host = tempfile::tempdir()?;
+        let vsock = VsockHost::new(Arc::new(|| {}));
+        let server = P9Server::attach(&vsock, None);
+        let exp = server.add_export(host.path(), "/work", true)?;
+        let suffix = exp
+            .name
+            .strip_prefix("m0-")
+            .expect("export name should carry random hex suffix");
+        assert_eq!(suffix.len(), 32);
+        assert!(
+            suffix
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
+
+        let mut s1 = test_session(None);
+        assert_eq!(
+            p9_attach(&mut s1, &server.exports, 1, "m0").err(),
+            Some(ENOENT)
+        );
+        p9_attach(&mut s1, &server.exports, 1, &exp.name).unwrap();
+        // Same session may re-attach with another FID.
+        p9_attach(&mut s1, &server.exports, 2, &exp.name).unwrap();
+
+        // A second independent connection cannot attach to an already-claimed export.
+        let mut s2 = test_session(None);
+        assert_eq!(
+            p9_attach(&mut s2, &server.exports, 1, &exp.name).err(),
+            Some(EACCES)
         );
         Ok(())
     }

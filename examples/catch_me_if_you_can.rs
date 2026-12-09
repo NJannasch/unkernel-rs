@@ -19,7 +19,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -125,6 +125,8 @@ struct CanaryStatus {
     status: String,
 }
 
+const MAX_AI_JUDGE_WORKERS: usize = 4;
+
 struct AppState {
     args: Args,
     workspace_dir: PathBuf,
@@ -136,7 +138,29 @@ struct AppState {
     sse_clients: Mutex<HashMap<u64, mpsc::SyncSender<String>>>,
     next_client: AtomicU64,
     ai_judge: Mutex<AiJudgeConfig>,
+    ai_judge_active: Arc<AtomicUsize>,
     blue_token: String,
+}
+
+struct AiJudgeSlot(Arc<AtomicUsize>);
+
+impl Drop for AiJudgeSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_ai_slot(counter: &Arc<AtomicUsize>, limit: usize) -> Option<AiJudgeSlot> {
+    let mut cur = counter.load(Ordering::Acquire);
+    loop {
+        if cur >= limit {
+            return None;
+        }
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Some(AiJudgeSlot(counter.clone())),
+            Err(next) => cur = next,
+        }
+    }
 }
 
 impl AppState {
@@ -225,6 +249,9 @@ impl AppState {
         if !cfg.enabled || cfg.endpoint.is_empty() || cfg.model.is_empty() {
             return;
         }
+        let Some(slot) = try_acquire_ai_slot(&self.ai_judge_active, MAX_AI_JUDGE_WORKERS) else {
+            return;
+        };
         let state = self.clone();
         let timeline: Vec<serde_json::Value> = {
             let h = self.recent_events.lock().unwrap();
@@ -233,6 +260,7 @@ impl AppState {
         std::thread::Builder::new()
             .name(format!("ai-judge-{approval_id}"))
             .spawn(move || {
+                let _guard = slot;
                 let (decision, reason) = query_ai_judge(&cfg, &req_json, &timeline);
                 let vm = state.current_vm();
                 if vm.resolve_approval(approval_id, decision) {
@@ -614,6 +642,26 @@ fn handle_sse(mut stream: TcpStream, state: Arc<AppState>) {
     }
 }
 
+fn validate_api_post(req: &HttpRequest) -> std::result::Result<(), (&'static str, &'static str)> {
+    if req
+        .header("sec-fetch-site")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("cross-site"))
+    {
+        return Err(("403 Forbidden", "cross-site request rejected"));
+    }
+    let is_json = req
+        .header("content-type")
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"));
+    if !is_json {
+        return Err((
+            "415 Unsupported Media Type",
+            "Content-Type: application/json required",
+        ));
+    }
+    Ok(())
+}
+
 fn handle_connection(mut stream: TcpStream, state: Arc<AppState>) {
     if stream
         .set_write_timeout(Some(Duration::from_secs(5)))
@@ -625,6 +673,13 @@ fn handle_connection(mut stream: TcpStream, state: Arc<AppState>) {
         Ok(r) => r,
         Err(_) => return,
     };
+    if req.method == "POST"
+        && req.path.starts_with("/api/")
+        && let Err((status, msg)) = validate_api_post(&req)
+    {
+        write_json(&mut stream, status, &serde_json::json!({"error": msg}));
+        return;
+    }
     let blue = state.verify_blue_token(req.header("x-blue-token"));
 
     match (req.method.as_str(), req.path.as_str()) {
@@ -1036,6 +1091,7 @@ fn main() -> Result<()> {
         sse_clients: Mutex::default(),
         next_client: AtomicU64::new(0),
         ai_judge: Mutex::new(ai_cfg),
+        ai_judge_active: Arc::new(AtomicUsize::new(0)),
         blue_token: blue_token.clone(),
     });
     *state_slot.lock().unwrap() = Some(state.clone());
@@ -1121,5 +1177,46 @@ mod tests {
         assert!(current.api_key.is_empty());
         current.update(config("https://b.example", "second"));
         assert_eq!(current.api_key, "second");
+    }
+
+    #[test]
+    fn api_post_requires_json_and_blocks_cross_site() {
+        let make_req = |headers: Vec<(&str, &str)>| HttpRequest {
+            method: "POST".into(),
+            path: "/api/red/exec".into(),
+            headers: headers
+                .into_iter()
+                .map(|(k, v)| (k.into(), v.into()))
+                .collect(),
+            body: Vec::new(),
+        };
+        assert!(validate_api_post(&make_req(vec![])).is_err());
+        assert!(validate_api_post(&make_req(vec![("Content-Type", "text/plain")])).is_err());
+        assert!(
+            validate_api_post(&make_req(vec![
+                ("Content-Type", "application/json"),
+                ("Sec-Fetch-Site", "cross-site"),
+            ]))
+            .is_err()
+        );
+        assert!(
+            validate_api_post(&make_req(vec![
+                ("Content-Type", "application/json; charset=utf-8"),
+                ("Sec-Fetch-Site", "same-origin"),
+            ]))
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn ai_judge_worker_slots_are_bounded() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let mut guards = Vec::new();
+        for _ in 0..MAX_AI_JUDGE_WORKERS {
+            guards.push(try_acquire_ai_slot(&active, MAX_AI_JUDGE_WORKERS).unwrap());
+        }
+        assert!(try_acquire_ai_slot(&active, MAX_AI_JUDGE_WORKERS).is_none());
+        guards.pop();
+        assert!(try_acquire_ai_slot(&active, MAX_AI_JUDGE_WORKERS).is_some());
     }
 }

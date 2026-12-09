@@ -182,6 +182,19 @@ fn encode_open_payload(
     Ok(out)
 }
 
+fn sanitize_error_msg(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes)
+        .chars()
+        .map(|c| {
+            if c.is_control() && c != '\t' && c != '\n' {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 fn read_frame(stream: &VsockStream, deadline: Option<Instant>) -> io::Result<(u8, u8, Vec<u8>)> {
     let mut hdr = [0u8; 4];
     stream.read_exact_deadline(&mut hdr, deadline)?;
@@ -234,7 +247,7 @@ fn read_opened(stream: &VsockStream, deadline: Option<Instant>) -> Result<u32> {
                 return Ok(pid);
             }
             FRAME_ERROR => {
-                bail!("kwtty: {}", String::from_utf8_lossy(&payload));
+                bail!("kwtty: {}", sanitize_error_msg(&payload));
             }
             _ => {
                 if ftype == FRAME_DATA || ftype == FRAME_EXIT || (flags & 1) != 0 {
@@ -305,7 +318,7 @@ pub fn connect_guest_tcp(
                 stream.close();
                 bail!(
                     "kwtty connect(127.0.0.1:{guest_port}): {}",
-                    String::from_utf8_lossy(&reply)
+                    sanitize_error_msg(&reply)
                 );
             }
             _ => {
@@ -381,6 +394,7 @@ pub fn exec_subprocess(vsock: &Arc<VsockHost>, opts: &ExecOptions) -> Result<Exe
     let mut stderr = Vec::new();
     let mut exit_code = None;
     let mut signal = None;
+    let mut loop_err: Option<wasmtime::Error> = None;
 
     loop {
         match read_frame(&stream, Some(deadline)) {
@@ -388,19 +402,25 @@ pub fn exec_subprocess(vsock: &Arc<VsockHost>, opts: &ExecOptions) -> Result<Exe
                 FRAME_DATA => {
                     if stdout.len() + payload.len() > max_buf {
                         abort_exec(&stream);
-                        bail!("kwtty: stdout exceeded max_buffer_bytes ({max_buf})");
+                        loop_err = Some(format_err!(
+                            "kwtty: stdout exceeded max_buffer_bytes ({max_buf})"
+                        ));
+                        break;
                     }
                     stdout.extend_from_slice(&payload);
                 }
                 FRAME_STDERR => {
                     if stderr.len() + payload.len() > max_buf {
                         abort_exec(&stream);
-                        bail!("kwtty: stderr exceeded max_buffer_bytes ({max_buf})");
+                        loop_err = Some(format_err!(
+                            "kwtty: stderr exceeded max_buffer_bytes ({max_buf})"
+                        ));
+                        break;
                     }
                     stderr.extend_from_slice(&payload);
                 }
                 FRAME_EXIT => {
-                    if payload.len() >= 3 {
+                    if payload.len() >= 2 {
                         match payload[0] {
                             0 => exit_code = Some(payload[1] as i32),
                             1 => signal = Some(payload[1] as i32),
@@ -411,32 +431,48 @@ pub fn exec_subprocess(vsock: &Arc<VsockHost>, opts: &ExecOptions) -> Result<Exe
                 }
                 FRAME_ERROR => {
                     stream.reset();
-                    bail!("kwtty: {}", String::from_utf8_lossy(&payload));
+                    loop_err = Some(format_err!("kwtty: {}", sanitize_error_msg(&payload)));
+                    break;
                 }
                 _ => {
                     if (flags & 1) != 0 {
                         stream.reset();
-                        bail!("kwtty unknown critical frame {ftype}");
+                        loop_err = Some(format_err!("kwtty unknown critical frame {ftype}"));
+                        break;
                     }
                 }
             },
             Err(e) if e.kind() == io::ErrorKind::TimedOut => {
                 abort_exec(&stream);
-                bail!("kwtty: command timed out after {} ms", timeout.as_millis());
+                loop_err = Some(format_err!(
+                    "kwtty: command timed out after {} ms",
+                    timeout.as_millis()
+                ));
+                break;
             }
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                stream.reset();
+                loop_err = Some(format_err!(
+                    "kwtty: unexpected EOF before receiving EXIT frame"
+                ));
                 break;
             }
             Err(e) => {
                 stream.reset();
-                bail!("kwtty read error: {e}");
+                loop_err = Some(format_err!("kwtty read error: {e}"));
+                break;
             }
         }
     }
 
-    stream.close();
+    if loop_err.is_none() {
+        stream.close();
+    }
     if let Some(h) = tx_handle {
         let _ = h.join();
+    }
+    if let Some(err) = loop_err {
+        return Err(err);
     }
 
     Ok(ExecResult {
@@ -528,10 +564,13 @@ pub fn run_interactive_pty(
             }
             Ok((FRAME_ERROR, _, payload)) => {
                 stream.reset();
-                bail!("kwtty PTY error: {}", String::from_utf8_lossy(&payload));
+                bail!("kwtty PTY error: {}", sanitize_error_msg(&payload));
             }
             Ok(_) => {}
-            Err(_) => break,
+            Err(e) => {
+                stream.reset();
+                bail!("kwtty PTY stream closed before EXIT frame: {e}");
+            }
         }
     }
     stream.close();
@@ -614,12 +653,101 @@ pub fn run_stdio_pipes(vsock: &Arc<VsockHost>, opts: &ExecOptions) -> Result<i32
             }
             Ok((FRAME_ERROR, _, payload)) => {
                 stream.reset();
-                bail!("kwtty stdio error: {}", String::from_utf8_lossy(&payload));
+                bail!("kwtty stdio error: {}", sanitize_error_msg(&payload));
             }
             Ok(_) => {}
-            Err(_) => break,
+            Err(e) => {
+                stream.reset();
+                bail!("kwtty stdio stream closed before EXIT frame: {e}");
+            }
         }
     }
     stream.close();
     Ok(exit_code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vsock::VSOCK_HEADER_SIZE;
+
+    fn make_vsock_pkt(src_port: u32, dst_port: u32, op: u16, payload: &[u8]) -> Vec<u8> {
+        let mut pkt = vec![0u8; VSOCK_HEADER_SIZE + payload.len()];
+        pkt[0..8].copy_from_slice(&3u64.to_le_bytes()); // src_cid = guest
+        pkt[8..16].copy_from_slice(&2u64.to_le_bytes()); // dst_cid = host
+        pkt[16..20].copy_from_slice(&src_port.to_le_bytes());
+        pkt[20..24].copy_from_slice(&dst_port.to_le_bytes());
+        pkt[24..28].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        pkt[28..30].copy_from_slice(&1u16.to_le_bytes()); // VIRTIO_VSOCK_TYPE_STREAM
+        pkt[30..32].copy_from_slice(&op.to_le_bytes());
+        pkt[36..40].copy_from_slice(&65536u32.to_le_bytes()); // buf_alloc
+        pkt[VSOCK_HEADER_SIZE..].copy_from_slice(payload);
+        pkt
+    }
+
+    fn run_mock_kwtty_server(send_exit: bool) -> Result<ExecResult> {
+        let vsock = VsockHost::new(Arc::new(|| {}));
+        vsock.driver_init(3, 65536);
+
+        let guest = vsock.clone();
+        let driver = std::thread::spawn(move || {
+            let mut local_port = 0u32;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if let Some(pkt) = guest.driver_recv() {
+                    let op = u16::from_le_bytes([pkt[30], pkt[31]]);
+                    let src_port = u32::from_le_bytes([pkt[16], pkt[17], pkt[18], pkt[19]]);
+                    if op == 1 {
+                        // OP_REQUEST -> reply OP_RESPONSE (2)
+                        local_port = src_port;
+                        guest.driver_send(&make_vsock_pkt(TTY_PORT, local_port, 2, &[]));
+                    } else if op == 5 && local_port != 0 {
+                        // Received FRAME_OPEN -> send FRAME_OPENED + optional FRAME_EXIT + OP_RST (3)
+                        let mut opened = vec![0u8; OPENED_SIZE];
+                        opened[0..2].copy_from_slice(&TTY_VERSION.to_le_bytes());
+                        opened[6..10].copy_from_slice(&42u32.to_le_bytes());
+                        let mut reply = encode_frame(FRAME_OPEN, 0, &opened).unwrap();
+                        if send_exit {
+                            reply.extend_from_slice(&encode_frame(FRAME_EXIT, 0, &[0, 7]).unwrap());
+                        }
+                        guest.driver_send(&make_vsock_pkt(TTY_PORT, local_port, 5, &reply));
+                        guest.driver_send(&make_vsock_pkt(TTY_PORT, local_port, 3, &[]));
+                        return;
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        });
+
+        let mut opts = ExecOptions::new("true", Vec::<String>::new());
+        opts.timeout_ms = Some(2_000);
+        let res = exec_subprocess(&vsock, &opts);
+        let _ = driver.join();
+        res
+    }
+
+    #[test]
+    fn exec_fails_closed_on_eof_before_exit_frame() {
+        let err = run_mock_kwtty_server(false).unwrap_err();
+        assert!(
+            err.to_string().contains("EOF") || err.to_string().contains("read error"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn exec_parses_two_byte_exit_frame() {
+        let res = run_mock_kwtty_server(true).unwrap();
+        assert_eq!(res.pid, 42);
+        assert_eq!(res.exit_code, Some(7));
+    }
+
+    #[test]
+    fn sanitize_error_strips_control_sequences() {
+        assert_eq!(
+            sanitize_error_msg(b"err:\x1b[31mbad\x07\n"),
+            "err:?[31mbad?\n"
+        );
+    }
 }

@@ -87,6 +87,12 @@ const MAX_IOVECS: usize = 1024;
 const MAX_PACKET_BYTES: usize = 65536;
 // Includes parked Linux tasks, secondary vCPUs and the boot and timer threads.
 const MAX_HOST_WORKERS: usize = 256;
+const MAX_TCP_CONSOLE_CLIENTS: usize = 4;
+const MAX_CONSOLE_STDIN_BYTES: usize = 64 * 1024;
+const TCP_CONSOLE_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
+const TCP_CONSOLE_READ_TIMEOUT: Duration = Duration::from_millis(500);
+const DEFAULT_RAM_LOAD_MAX_CPUS: u32 = 4;
+const DEFAULT_RAM_LOAD_MAX_MEMORY_MIB: u32 = 256;
 
 fn guest_range(memory: usize, addr: u64, len: u64, limit: usize) -> Option<Range<usize>> {
     let start = usize::try_from(addr).ok()?;
@@ -314,6 +320,16 @@ struct PortableVmPolicy {
 }
 
 impl VmSnapshot {
+    /// Return the snapshot's base network configuration.
+    pub fn base_net_config(&self) -> &NetConfig {
+        &self.base_config.net
+    }
+
+    /// Return the snapshot's base monitor configuration.
+    pub fn base_monitor_config(&self) -> &MonitorConfig {
+        &self.base_config.monitor
+    }
+
     /// Boot an independent branch VM from this snapshot, optionally overriding network or
     /// host monitoring/approval policies (e.g., to compare agent behavior when a sensitive read
     /// or outbound domain is allowed vs. blocked).
@@ -581,6 +597,8 @@ struct PortableRamHeader {
     distro_file: Option<PathBuf>,
     #[serde(skip_deserializing)]
     bundle_file: Option<PathBuf>,
+    #[serde(default)]
+    vmi_offsets: Option<TaskStructOffsets>,
     run_meta: Vec<(u64, usize)>,
 }
 
@@ -618,6 +636,7 @@ impl PortableRamHeader {
 #[derive(Clone)]
 pub struct RamSnapshot {
     base_config: VmConfig,
+    vmi_offsets: Option<TaskStructOffsets>,
     pub memory_bytes: usize,
     pub monotonic_ns: u64,
     pub vsock_init: Option<(u32, u32)>,
@@ -667,6 +686,7 @@ impl RamSnapshot {
             distro: self.base_config.distro.clone(),
             distro_file: self.base_config.distro_file.clone(),
             bundle_file: self.base_config.bundle_file.clone(),
+            vmi_offsets: self.vmi_offsets,
             run_meta: self.pages.iter().map(|(off, b)| (*off, b.len())).collect(),
         };
         header.validate_pages()?;
@@ -697,8 +717,8 @@ impl RamSnapshot {
             path,
             &VmConfig {
                 offline: true,
-                cpus: MAX_VCPUS,
-                memory_mib: MAX_MEMORY_MIB,
+                cpus: DEFAULT_RAM_LOAD_MAX_CPUS,
+                memory_mib: DEFAULT_RAM_LOAD_MAX_MEMORY_MIB,
                 ..VmConfig::default()
             },
         )
@@ -768,6 +788,7 @@ impl RamSnapshot {
         };
         Ok(Self {
             base_config,
+            vmi_offsets: header.vmi_offsets,
             memory_bytes: header.memory_bytes,
             monotonic_ns: header.monotonic_ns,
             vsock_init: header.vsock_init,
@@ -893,6 +914,13 @@ struct CapturedRam {
     pages: Vec<(u64, Vec<u8>)>,
 }
 
+struct SpawnJob {
+    name: String,
+    stack_bytes: usize,
+    thunk: Box<dyn FnOnce() + Send + 'static>,
+    reply: mpsc::SyncSender<std::io::Result<()>>,
+}
+
 struct VmState {
     engine: Engine,
     module: Module,
@@ -905,7 +933,7 @@ struct VmState {
     initrd: Arc<Vec<u8>>,
     disks: Vec<BlockDevice>,
     forward_console: bool,
-    console_clients: Mutex<Vec<std::net::TcpStream>>,
+    console_clients: Mutex<Vec<(u64, std::net::TcpStream)>>,
     time_warp: bool,
     virtual_offset_ns: AtomicU64,
     vm_deadline: Option<Instant>,
@@ -938,6 +966,8 @@ struct VmState {
     // Closing the original sender at exit makes disconnection a join barrier.
     workers: Mutex<Option<Arc<mpsc::Sender<()>>>>,
     workers_done: Mutex<mpsc::Receiver<()>>,
+    spawner: Mutex<Option<mpsc::Sender<SpawnJob>>>,
+    spawner_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
     exited: AtomicBool,
     timed_out: AtomicBool,
     exit_code: AtomicI32,
@@ -1005,26 +1035,43 @@ impl VmState {
             Arc::clone(sender)
         };
         let vm = self.clone();
+        let thunk: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
+            let result = run(&vm);
+            if !vm.exited.load(Ordering::SeqCst) {
+                let err = result
+                    .err()
+                    .unwrap_or_else(|| format_err!("kernel entry returned"));
+                if err.root_cause().to_string() != "task_dead" {
+                    eprintln!(
+                        "[unkernel-rs] {}: {err:#}",
+                        std::thread::current().name().unwrap()
+                    );
+                    vm.trigger_exit(254);
+                }
+            }
+            drop(vm);
+            drop(worker);
+        });
+        let spawner = self.spawner.lock().unwrap().clone();
+        if let Some(tx) = spawner {
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            tx.send(SpawnJob {
+                name,
+                stack_bytes,
+                thunk,
+                reply: reply_tx,
+            })
+            .map_err(|_| format_err!("vm_exited"))?;
+            reply_rx
+                .recv()
+                .map_err(|_| format_err!("vm_exited"))?
+                .context("spawn guest worker")?;
+            return Ok(());
+        }
         std::thread::Builder::new()
             .name(name)
             .stack_size(stack_bytes)
-            .spawn(move || {
-                let result = run(&vm);
-                if !vm.exited.load(Ordering::SeqCst) {
-                    let err = result
-                        .err()
-                        .unwrap_or_else(|| format_err!("kernel entry returned"));
-                    if err.root_cause().to_string() != "task_dead" {
-                        eprintln!(
-                            "[unkernel-rs] {}: {err:#}",
-                            std::thread::current().name().unwrap()
-                        );
-                        vm.trigger_exit(254);
-                    }
-                }
-                drop(vm);
-                drop(worker);
-            })
+            .spawn(thunk)
             .context("spawn guest worker")?;
         Ok(())
     }
@@ -1034,10 +1081,27 @@ impl VmState {
         if addr.saturating_add(dst.len()) > data.len() {
             return;
         }
-        for (i, b) in dst.iter_mut().enumerate() {
-            unsafe {
-                *b = AtomicU8::from_ptr(data[addr + i].get()).load(Ordering::Relaxed);
-            }
+        let mut off = 0usize;
+        let len = dst.len();
+        // Head bytes until 4-byte alignment.
+        while off < len && !(data[addr + off].get() as usize).is_multiple_of(4) {
+            dst[off] =
+                unsafe { AtomicU8::from_ptr(data[addr + off].get()).load(Ordering::Relaxed) };
+            off += 1;
+        }
+        // Aligned 32-bit atomic bulk loads match 32-bit atomic guest words.
+        while len - off >= 4 {
+            let word = unsafe {
+                AtomicU32::from_ptr(data[addr + off].get().cast()).load(Ordering::Relaxed)
+            };
+            dst[off..off + 4].copy_from_slice(&word.to_ne_bytes());
+            off += 4;
+        }
+        // Tail bytes.
+        while off < len {
+            dst[off] =
+                unsafe { AtomicU8::from_ptr(data[addr + off].get()).load(Ordering::Relaxed) };
+            off += 1;
         }
     }
 
@@ -1135,7 +1199,10 @@ impl VmState {
     fn push_console_input(&self, bytes: &[u8]) {
         {
             let mut q = self.wake_mu.lock().unwrap();
-            q.extend(bytes);
+            let avail = MAX_CONSOLE_STDIN_BYTES.saturating_sub(q.len());
+            if avail > 0 {
+                q.extend(&bytes[..bytes.len().min(avail)]);
+            }
         }
         self.set_irq_bits(IRQ_CONSOLE_BIT);
     }
@@ -1143,6 +1210,7 @@ impl VmState {
     fn trigger_exit(&self, code: i32) {
         if !self.exited.swap(true, Ordering::SeqCst) {
             self.workers.lock().unwrap().take();
+            self.spawner.lock().unwrap().take();
             self.exit_code.store(code, Ordering::SeqCst);
             self.monitor.shutdown();
             if let Some(vsock) = self.vsock.lock().unwrap().as_ref() {
@@ -1178,6 +1246,9 @@ impl VmState {
     fn stop_workers(&self, code: i32) {
         self.trigger_exit(code);
         let _ = self.workers_done.lock().unwrap().recv();
+        if let Some(handle) = self.spawner_handle.lock().unwrap().take() {
+            let _ = handle.join();
+        }
     }
 
     fn wait32(
@@ -1194,6 +1265,27 @@ impl VmState {
         } else {
             self.memory
                 .atomic_wait32(addr, expected, timeout)
+                .map(|r| r as i32)
+                .map_err(Into::into)
+        };
+        slot.store(NO_WAIT, Ordering::SeqCst);
+        result
+    }
+
+    fn wait64(
+        &self,
+        cpu: usize,
+        addr: u64,
+        expected: u64,
+        timeout: Option<Duration>,
+    ) -> Result<i32> {
+        let slot = &self.cpus[cpu].wait_addr;
+        slot.store(addr, Ordering::SeqCst);
+        let result = if self.exited.load(Ordering::SeqCst) {
+            Err(format_err!("vm_exited"))
+        } else {
+            self.memory
+                .atomic_wait64(addr, expected, timeout)
                 .map(|r| r as i32)
                 .map_err(Into::into)
         };
@@ -1336,9 +1428,9 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
             }
             // A fresh instance runs the Wasm data-segment initializer. CPU 0
             // reserves this word at boot and wasm-ld sets it to 2 on completion.
-            if !vm
+            if vm
                 .atomic_word(data.init_flag_val as usize)
-                .is_some_and(|word| word.load(Ordering::Acquire) == 2u32.to_le())
+                .is_none_or(|word| word.load(Ordering::Acquire) != 2u32.to_le())
             {
                 bail!("cannot start vCPU {id}: shared kernel data is not initialized");
             }
@@ -1370,6 +1462,27 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                 .ok_or(wasmtime::Trap::MemoryOutOfBounds)?;
             let data = caller.data();
             data.vm.wait32(
+                data.cpu_id,
+                addr,
+                expected,
+                (ns >= 0).then(|| Duration::from_nanos(ns as u64)),
+            )
+        },
+    )?;
+    linker.func_wrap(
+        "unkernel_rs",
+        "atomic_wait64",
+        |caller: Caller<'_, TaskStore>,
+         base: u32,
+         expected: u64,
+         ns: i64,
+         offset: u64|
+         -> Result<i32> {
+            let addr = u64::from(base)
+                .checked_add(offset)
+                .ok_or(wasmtime::Trap::MemoryOutOfBounds)?;
+            let data = caller.data();
+            data.vm.wait64(
                 data.cpu_id,
                 addr,
                 expected,
@@ -1615,7 +1728,8 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
             }
             let dst_port = u32::from_le_bytes(pkt[20..24].try_into().unwrap());
             if dst_port == P9_VSOCK_PORT {
-                vm.vmi.record_p9_tx(&vm.monitor);
+                vm.vmi
+                    .record_p9_tx_on_cpu(caller.data().cpu_id, &vm.monitor);
             }
             vsock.driver_send(&pkt)
         },
@@ -1836,7 +1950,8 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
             };
             let mut frame = vec![0u8; range.len()];
             vm.mem_read(range.start, &mut frame);
-            vm.vmi.record_net_tx(&vm.monitor);
+            vm.vmi
+                .record_net_tx_on_cpu(caller.data().cpu_id, &vm.monitor);
             net.send_frame(&frame);
             len
         },
@@ -2065,7 +2180,14 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                     }
                     if has_tcp_console {
                         let mut clients = vm.console_clients.lock().unwrap();
-                        clients.retain_mut(|stream| stream.write_all(&chunk).is_ok());
+                        clients.retain_mut(|(_, stream)| {
+                            if stream.write_all(&chunk).is_ok() {
+                                true
+                            } else {
+                                let _ = stream.shutdown(std::net::Shutdown::Both);
+                                false
+                            }
+                        });
                     }
                 }
             }
@@ -2436,7 +2558,9 @@ fn instantiate_for_task(
 ) -> Result<(Store<TaskStore>, Instance, GlobalHandles)> {
     let limits = StoreLimitsBuilder::new()
         .memory_size(vm.memory_bytes + (64 << 20))
+        .memories(0)
         .tables(64)
+        .table_elements(65_536)
         .instances(32_768)
         .build();
 
@@ -2547,6 +2671,7 @@ fn shared_engine() -> Result<Engine> {
     let mut wt_cfg = Config::new();
     wt_cfg.wasm_threads(true);
     wt_cfg.shared_memory(true);
+    wt_cfg.wasm_multi_memory(false);
     wt_cfg.wasm_simd(true);
     wt_cfg.epoch_interruption(true);
     let eng = Engine::new(&wt_cfg)?;
@@ -2625,6 +2750,16 @@ fn load_cached_artifacts(
     };
     cache.lock().unwrap().insert(key, entry.clone());
     Ok((entry, load_ms))
+}
+
+fn compute_allow_outbound_tcp(cfg: &VmConfig) -> bool {
+    (cfg.net.enabled
+        || !cfg.net.allow_hosts.is_empty()
+        || cfg.net.vmi_tls
+        || cfg.net.mitm_tls
+        || cfg.monitor.ask_net)
+        && !cfg.net.sinkhole
+        && !cfg.net.deny_all_egress
 }
 
 /// A live `unkernel` Linux VM running inside `wasmtime`.
@@ -2774,6 +2909,7 @@ impl Vm {
             || cfg.net.vmi_tls
             || cfg.net.mitm_tls
             || cfg.monitor.ask_net;
+        let allow_outbound_tcp = compute_allow_outbound_tcp(&cfg);
         let host_resolvers = if net_enabled {
             load_host_resolvers()
         } else {
@@ -2807,29 +2943,6 @@ impl Vm {
         // Pre-open /proc/self/status before Landlock so peak_rss_mib() stays accurate without /proc opens
         init_rss_handle();
 
-        // Apply optional Linux Landlock self-sandboxing BEFORE booting any Wasm code or spawning kthreads
-        let sandbox_status = if cfg.sandbox || cfg.require_sandbox {
-            match apply_landlock(&grants, net_enabled) {
-                Ok(st) => {
-                    if cfg.require_sandbox && !st.enabled {
-                        bail!(
-                            "Landlock sandbox required but unavailable: {}",
-                            st.reason.unwrap_or_else(|| "unsupported kernel".into())
-                        );
-                    }
-                    st
-                }
-                Err(e) => bail!("failed to apply Landlock sandbox: {e}"),
-            }
-        } else {
-            SandboxStatus {
-                enabled: false,
-                landlock_abi: None,
-                net_blocked: false,
-                reason: Some("disabled by config".into()),
-            }
-        };
-
         let pages = cfg.memory_mib * 16; // 64 KiB Wasm pages
         let memory_bytes = (pages as usize) * 65536;
         if let Some(snap) = ram_restore
@@ -2845,6 +2958,11 @@ impl Vm {
         let pause = PauseController::new(engine.clone());
         let monitor = Monitor::new(cfg.monitor, pause.clone());
         let vmi = VmiTracker::new(memory.clone(), memory_bytes);
+        if let Some(snap) = ram_restore
+            && let Some(off) = snap.vmi_offsets
+        {
+            vmi.seed_offsets(off);
+        }
         monitor.attach_vmi(vmi.clone());
 
         let vm_deadline = cfg
@@ -2898,6 +3016,8 @@ impl Vm {
             last_monotonic_ns: AtomicU64::new(ram_restore.map(|s| s.monotonic_ns).unwrap_or(0)),
             workers: Mutex::new(Some(Arc::new(workers))),
             workers_done: Mutex::new(workers_done),
+            spawner: Mutex::new(None),
+            spawner_handle: Mutex::new(None),
             exited: AtomicBool::new(false),
             timed_out: AtomicBool::new(false),
             exit_code: AtomicI32::new(0),
@@ -2910,45 +3030,93 @@ impl Vm {
             }
         }
 
-        // Optional TCP console bridge (`--tcp-console 127.0.0.1:2323`)
+        // Optional TCP console bridge (`--tcp-console 127.0.0.1:2323`), bound before Landlock
         if let Some(bind_addr) = &cfg.tcp_console {
             let listener = std::net::TcpListener::bind(bind_addr)
                 .with_context(|| format!("bind tcp_console on {bind_addr}"))?;
             listener.set_nonblocking(true)?;
             let st_con = Arc::downgrade(&state);
+            let active_clients = Arc::new(AtomicUsize::new(0));
+            let next_client_id = Arc::new(AtomicU64::new(1));
             std::thread::Builder::new()
                 .name("unkernel-tcp-console".into())
                 .spawn(move || {
                     use std::io::Read;
+                    struct ClientGuard {
+                        active: Arc<AtomicUsize>,
+                        state: std::sync::Weak<VmState>,
+                        id: u64,
+                    }
+                    impl Drop for ClientGuard {
+                        fn drop(&mut self) {
+                            self.active.fetch_sub(1, Ordering::AcqRel);
+                            if let Some(st) = self.state.upgrade() {
+                                st.console_clients
+                                    .lock()
+                                    .unwrap()
+                                    .retain(|(cid, _)| *cid != self.id);
+                            }
+                        }
+                    }
+
                     while let Some(st) = st_con.upgrade() {
                         if st.exited.load(Ordering::SeqCst) {
                             break;
                         }
                         match listener.accept() {
                             Ok((mut stream, _)) => {
-                                let _ = stream.set_nonblocking(false);
-                                if let Ok(writer) = stream.try_clone() {
-                                    st.console_clients.lock().unwrap().push(writer);
+                                // Enforce concurrent client cap.
+                                let prev = active_clients.fetch_add(1, Ordering::AcqRel);
+                                if prev >= MAX_TCP_CONSOLE_CLIENTS {
+                                    active_clients.fetch_sub(1, Ordering::AcqRel);
+                                    drop(stream);
+                                    continue;
                                 }
+                                let client_id = next_client_id.fetch_add(1, Ordering::Relaxed);
+                                let _ = stream.set_nonblocking(false);
+                                let _ = stream.set_read_timeout(Some(TCP_CONSOLE_READ_TIMEOUT));
+                                if let Ok(writer) = stream.try_clone() {
+                                    let _ =
+                                        writer.set_write_timeout(Some(TCP_CONSOLE_WRITE_TIMEOUT));
+                                    st.console_clients.lock().unwrap().push((client_id, writer));
+                                }
+                                let guard = ClientGuard {
+                                    active: Arc::clone(&active_clients),
+                                    state: Arc::downgrade(&st),
+                                    id: client_id,
+                                };
                                 let st_rx = Arc::downgrade(&st);
-                                std::thread::Builder::new()
+                                if std::thread::Builder::new()
                                     .name("unkernel-tcp-console-rx".into())
                                     .spawn(move || {
+                                        let _guard = guard;
                                         let mut buf = [0u8; 1024];
-                                        while let Ok(n) = stream.read(&mut buf) {
-                                            if n == 0 {
-                                                break;
-                                            }
+                                        loop {
                                             let Some(st_live) = st_rx.upgrade() else {
                                                 break;
                                             };
                                             if st_live.exited.load(Ordering::SeqCst) {
                                                 break;
                                             }
-                                            st_live.push_console_input(&buf[..n]);
+                                            match stream.read(&mut buf) {
+                                                Ok(0) => break,
+                                                Ok(n) => st_live.push_console_input(&buf[..n]),
+                                                Err(ref e)
+                                                    if e.kind()
+                                                        == std::io::ErrorKind::WouldBlock
+                                                        || e.kind()
+                                                            == std::io::ErrorKind::TimedOut =>
+                                                {
+                                                    continue;
+                                                }
+                                                Err(_) => break,
+                                            }
                                         }
                                     })
-                                    .ok();
+                                    .is_err()
+                                {
+                                    // ClientGuard drops immediately if thread spawn fails.
+                                }
                             }
                             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                                 std::thread::sleep(Duration::from_millis(25));
@@ -2975,6 +3143,7 @@ impl Vm {
         };
         let mitm_ca_pem = mitm_ca.as_ref().map(|ca| ca.ca_cert_pem().to_string());
 
+        // Construct NetStack (with pre-bound PortForward listeners) BEFORE Landlock takes effect.
         if let Some(att) = cfg.switch.clone() {
             let raise_irq = state.irq_callback(IRQ_NET_BIT);
             let port = att.switch.add_port(
@@ -3047,6 +3216,72 @@ impl Vm {
         }
 
         let p9 = P9Server::attach(&vsock, Some(monitor.clone()));
+
+        // Apply optional Linux Landlock self-sandboxing inside a dedicated per-VM worker-spawner
+        // thread so all vCPU/boot/epoch workers inherit confinement while leaving the caller thread
+        // (and VmPool replenisher / `:cow` commit_workspace()) unrestricted.
+        let apply_sandbox = cfg.sandbox || cfg.require_sandbox;
+        let require_sandbox = cfg.require_sandbox;
+        let (status_tx, status_rx) = mpsc::sync_channel::<Result<SandboxStatus>>(1);
+        let (spawn_tx, spawn_rx) = mpsc::channel::<SpawnJob>();
+        let spawner_handle = std::thread::Builder::new()
+            .name("unkernel-spawner".into())
+            .spawn(move || {
+                let status = if apply_sandbox {
+                    match apply_landlock(&grants, allow_outbound_tcp) {
+                        Ok(st) => {
+                            if require_sandbox && !st.enabled {
+                                Err(format_err!(
+                                    "Landlock sandbox required but unavailable: {}",
+                                    st.reason.unwrap_or_else(|| "unsupported kernel".into())
+                                ))
+                            } else {
+                                Ok(st)
+                            }
+                        }
+                        Err(e) => Err(format_err!("failed to apply Landlock sandbox: {e}")),
+                    }
+                } else {
+                    Ok(SandboxStatus {
+                        enabled: false,
+                        landlock_abi: None,
+                        net_blocked: false,
+                        reason: Some("disabled by config".into()),
+                    })
+                };
+                let ok = status.is_ok();
+                let _ = status_tx.send(status);
+                if !ok {
+                    return;
+                }
+                while let Ok(job) = spawn_rx.recv() {
+                    let res = std::thread::Builder::new()
+                        .name(job.name)
+                        .stack_size(job.stack_bytes)
+                        .spawn(job.thunk)
+                        .map(|_| ());
+                    let _ = job.reply.send(res);
+                }
+            })
+            .context("spawn VM worker spawner thread")?;
+
+        let sandbox_status = match status_rx.recv() {
+            Ok(Ok(st)) => st,
+            Ok(Err(e)) => {
+                drop(spawn_tx);
+                let _ = spawner_handle.join();
+                state.stop_workers(1);
+                return Err(e);
+            }
+            Err(_) => {
+                drop(spawn_tx);
+                let _ = spawner_handle.join();
+                state.stop_workers(1);
+                bail!("VM worker spawner thread exited before reporting sandbox status");
+            }
+        };
+        *state.spawner.lock().unwrap() = Some(spawn_tx);
+        *state.spawner_handle.lock().unwrap() = Some(spawner_handle);
 
         // Background epoch ticker enforces hard VM timeout even during tight infinite loops
         if let Some(deadline) = vm_deadline {
@@ -3302,6 +3537,7 @@ impl Vm {
                 Ok(Ok(captured)) => {
                     return Ok(RamSnapshot {
                         base_config: self.boot_config.clone(),
+                        vmi_offsets: self.vmi.offsets(),
                         memory_bytes: captured.memory_bytes,
                         monotonic_ns: captured.monotonic_ns,
                         vsock_init: self.vsock.driver_params(),
@@ -3565,7 +3801,9 @@ impl Vm {
             }
         }
         self.state.stop_workers(0);
-        self.state.console_clients.lock().unwrap().clear();
+        for (_, stream) in self.state.console_clients.lock().unwrap().drain(..) {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
         for d in &self.state.disks {
             let _ = d.flush();
         }
@@ -3825,6 +4063,7 @@ mod tests {
         let path = temp.path().join("small.ukram");
         let snap = RamSnapshot {
             base_config: VmConfig::default(),
+            vmi_offsets: None,
             memory_bytes: 48 << 20,
             monotonic_ns: 0,
             vsock_init: None,
@@ -4133,5 +4372,193 @@ mod tests {
         assert!(MountSpec::parse("/only-one").is_err());
         assert!(MountSpec::parse("a:b:invalid").is_err());
         assert!(MountSpec::parse(r"C:\only-drive").is_err());
+    }
+
+    #[test]
+    fn allow_outbound_tcp_blocks_sinkhole_deny_egress_and_inbound_only_forwards() {
+        let mut cfg = VmConfig::default();
+        assert!(!compute_allow_outbound_tcp(&cfg));
+
+        // Inbound-only port forward without outbound net stays outbound-blocked.
+        cfg.net.port_forwards.push(crate::net::PortForward {
+            host_ip: std::net::Ipv4Addr::LOCALHOST,
+            host_port: 0,
+            guest_port: 8080,
+        });
+        assert!(!compute_allow_outbound_tcp(&cfg));
+
+        // Explicit outbound net allows TCP connect unless sinkhole or deny_all_egress is set.
+        cfg.net.enabled = true;
+        assert!(compute_allow_outbound_tcp(&cfg));
+
+        cfg.net.sinkhole = true;
+        assert!(!compute_allow_outbound_tcp(&cfg));
+
+        cfg.net.sinkhole = false;
+        cfg.net.deny_all_egress = true;
+        assert!(!compute_allow_outbound_tcp(&cfg));
+
+        // Allowlist / ask_net enable outbound TCP when not in sinkhole/deny-all mode.
+        cfg.net.enabled = false;
+        cfg.net.deny_all_egress = false;
+        cfg.net.allow_hosts.push("example.org".into());
+        assert!(compute_allow_outbound_tcp(&cfg));
+        cfg.net.sinkhole = true;
+        assert!(!compute_allow_outbound_tcp(&cfg));
+    }
+
+    #[test]
+    fn ram_snapshot_default_load_enforces_conservative_resource_bounds() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("large.ukram");
+        let snap = RamSnapshot {
+            base_config: VmConfig {
+                cpus: 8,
+                memory_mib: 512,
+                ..VmConfig::default()
+            },
+            vmi_offsets: None,
+            memory_bytes: 512 << 20,
+            monotonic_ns: 0,
+            vsock_init: None,
+            pages: vec![(0, vec![1; PAGE_BYTES])],
+        };
+        snap.save(&path)?;
+
+        // Default load rejects >4 CPUs / >256 MiB checkpoints.
+        assert!(RamSnapshot::load(&path).is_err());
+
+        // Explicit local configuration permits higher bounds when authorized.
+        let loaded = RamSnapshot::load_with_config(
+            &path,
+            &VmConfig {
+                offline: true,
+                cpus: 8,
+                memory_mib: 512,
+                ..VmConfig::default()
+            },
+        )?;
+        assert_eq!(loaded.base_config.cpus, 8);
+        assert_eq!(loaded.memory_bytes, 512 << 20);
+        Ok(())
+    }
+
+    #[test]
+    fn mem_read_aligned_bulk_and_console_stdin_cap() -> Result<()> {
+        let engine = shared_engine()?;
+        let memory = SharedMemory::new(&engine, MemoryType::shared(2, 2))?;
+        let pause = PauseController::new(engine.clone());
+        let monitor = Monitor::new(MonitorConfig::default(), pause.clone());
+        let vmi = VmiTracker::new(memory.clone(), 2 * 65536);
+        let (workers, workers_done) = mpsc::channel();
+        let state = VmState {
+            engine: engine.clone(),
+            module: Module::new(&engine, b"\0asm\x01\0\0\0")?,
+            instance_pre: OnceLock::new(),
+            memory,
+            memory_bytes: 2 * 65536,
+            boot_instant: Instant::now(),
+            monotonic_base_ns: 0,
+            args: Vec::new(),
+            initrd: Arc::new(Vec::new()),
+            disks: Vec::new(),
+            forward_console: false,
+            console_clients: Mutex::new(Vec::new()),
+            time_warp: false,
+            virtual_offset_ns: AtomicU64::new(0),
+            vm_deadline: None,
+            ram_restore: false,
+            pending_snapshot: Mutex::new(None),
+            irq_addr: AtomicUsize::new(0),
+            cpus: Vec::new(),
+            switches: AtomicI32::new(0),
+            wake_mu: Mutex::new(VecDeque::new()),
+            open_files: Mutex::new(HashMap::new()),
+            vsock: Mutex::new(None),
+            net: Mutex::new(None),
+            pause,
+            monitor,
+            vmi,
+            last_monotonic_ns: AtomicU64::new(0),
+            workers: Mutex::new(Some(Arc::new(workers))),
+            workers_done: Mutex::new(workers_done),
+            spawner: Mutex::new(None),
+            spawner_handle: Mutex::new(None),
+            exited: AtomicBool::new(false),
+            timed_out: AtomicBool::new(false),
+            exit_code: AtomicI32::new(0),
+        };
+
+        // Verify aligned/unaligned head + AtomicU32 bulk + tail reads match written pattern.
+        let pattern: Vec<u8> = (0..64u8)
+            .map(|i| i.wrapping_mul(7).wrapping_add(3))
+            .collect();
+        for offset in 0..8usize {
+            for len in [0usize, 1, 2, 3, 4, 5, 7, 8, 13, 31, 32] {
+                let addr = 128 + offset;
+                state.mem_write(addr, &pattern[..len]);
+                let mut got = vec![0u8; len];
+                state.mem_read(addr, &mut got);
+                assert_eq!(got, &pattern[..len], "offset={offset} len={len}");
+            }
+        }
+
+        // Verify console stdin buffer caps at MAX_CONSOLE_STDIN_BYTES (64 KiB).
+        let big = vec![b'A'; MAX_CONSOLE_STDIN_BYTES + 4096];
+        state.push_console_input(&big);
+        assert_eq!(state.wake_mu.lock().unwrap().len(), MAX_CONSOLE_STDIN_BYTES);
+        state.push_console_input(b"extra");
+        assert_eq!(state.wake_mu.lock().unwrap().len(), MAX_CONSOLE_STDIN_BYTES);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sandboxed_vm_preserves_caller_thread_and_allows_cow_commit() -> Result<()> {
+        let cached = default_cache_dir().join(format!("v{DEFAULT_UNKERNEL_VERSION}"));
+        if !cached.join("unkernel.wasm").is_file() || !cached.join("alpine.erofs").is_file() {
+            return Ok(());
+        }
+        let work_dir = tempfile::tempdir()?;
+        let outside_dir = tempfile::tempdir()?;
+        let outside_file = outside_dir.path().join("probe.txt");
+        std::fs::write(&outside_file, b"caller-ok")?;
+
+        let vm = Vm::boot(VmConfig {
+            offline: true,
+            sandbox: true,
+            mounts: vec![MountSpec {
+                host_path: work_dir.path().to_path_buf(),
+                guest_path: "/work".to_string(),
+                read_only: false,
+                copy_on_write: true,
+            }],
+            net: NetConfig {
+                sinkhole: true,
+                ..NetConfig::default()
+            },
+            ..VmConfig::default()
+        })?;
+        let st = vm.sandbox_status().clone();
+        if st.enabled && st.landlock_abi.unwrap_or(0) >= 4 {
+            assert!(
+                st.net_blocked,
+                "sandbox + sinkhole must block outbound host TCP"
+            );
+        }
+
+        // Caller thread must remain unrestricted so host file operations & :cow commit succeed.
+        assert_eq!(std::fs::read(&outside_file)?, b"caller-ok");
+
+        let res = vm.exec(&ExecOptions::shell("echo sandbox-cow > /work/out.txt"))?;
+        assert_eq!(res.exit_code, Some(0));
+        let diff = vm.commit_workspace("/work")?;
+        assert_eq!(diff.created, vec!["out.txt"]);
+        assert_eq!(
+            std::fs::read_to_string(work_dir.path().join("out.txt"))?.trim(),
+            "sandbox-cow"
+        );
+        vm.shutdown();
+        Ok(())
     }
 }

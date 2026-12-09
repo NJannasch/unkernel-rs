@@ -19,7 +19,57 @@ use std::sync::{Arc, Mutex};
 use wasmtime::{Result, bail, format_err};
 
 const MAX_AUDIT_RING: usize = 200;
+const MAX_MCP_LINE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_MCP_TIMEOUT_MS: u64 = 300_000;
+const MAX_MCP_SNAPSHOTS: usize = 64;
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+
+enum BoundedLine {
+    Eof,
+    Line(String),
+    TooLong,
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<BoundedLine> {
+    let mut buf = Vec::new();
+    let mut oversized = false;
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            if buf.is_empty() && !oversized {
+                return Ok(BoundedLine::Eof);
+            }
+            break;
+        }
+        if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if !oversized && buf.len() + take <= max_bytes {
+                buf.extend_from_slice(&chunk[..take]);
+            } else {
+                oversized = true;
+            }
+            reader.consume(take);
+            break;
+        }
+        let len = chunk.len();
+        if !oversized && buf.len() + len <= max_bytes {
+            buf.extend_from_slice(chunk);
+        } else {
+            oversized = true;
+            buf.clear();
+        }
+        reader.consume(len);
+    }
+    if oversized {
+        return Ok(BoundedLine::TooLong);
+    }
+    let line = String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok(BoundedLine::Line(line))
+}
+
+fn clamp_timeout_ms(ms: u64) -> u64 {
+    ms.clamp(1, MAX_MCP_TIMEOUT_MS)
+}
 
 struct SnapshotStore {
     path: PathBuf,
@@ -281,7 +331,7 @@ fn call_tool(state: &mut McpState, name: &str, args: &Value) -> Result<Value> {
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
             if let Some(t) = args.get("timeout_ms").and_then(|v| v.as_u64()) {
-                opts.timeout_ms = Some(t);
+                opts.timeout_ms = Some(clamp_timeout_ms(t));
             }
             if let Some(env_obj) = args.get("env").and_then(|v| v.as_object()) {
                 let mut env = BTreeMap::new();
@@ -309,6 +359,11 @@ fn call_tool(state: &mut McpState, name: &str, args: &Value) -> Result<Value> {
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| format_err!("missing required string argument 'name'"))?
                 .to_string();
+            if !state.snapshots.contains_key(&snap_name)
+                && state.snapshots.len() >= MAX_MCP_SNAPSHOTS
+            {
+                bail!("snapshot limit reached (max {MAX_MCP_SNAPSHOTS})");
+            }
             let vm = state.ensure_vm()?;
             let snap = vm.snapshot()?;
             let workspace_count = snap.workspaces.len();
@@ -351,6 +406,11 @@ fn call_tool(state: &mut McpState, name: &str, args: &Value) -> Result<Value> {
                 .get("path")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| format_err!("missing required string argument 'path'"))?;
+            if !state.snapshots.contains_key(&snap_name)
+                && state.snapshots.len() >= MAX_MCP_SNAPSHOTS
+            {
+                bail!("snapshot limit reached (max {MAX_MCP_SNAPSHOTS})");
+            }
             let snap = state.store.load(path)?;
             let workspace_count = snap.workspaces.len();
             let has_disk = snap.disk.is_some();
@@ -384,7 +444,7 @@ fn call_tool(state: &mut McpState, name: &str, args: &Value) -> Result<Value> {
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
             if let Some(t) = args.get("timeout_ms").and_then(|v| v.as_u64()) {
-                opts.timeout_ms = Some(t);
+                opts.timeout_ms = Some(clamp_timeout_ms(t));
             }
             let branch = snap.boot_with_runtime_policy(&state.base_cfg, &state.store.path)?;
             let res = branch.exec(&opts)?;
@@ -605,7 +665,7 @@ pub fn run_mcp_with_io<R: BufRead, W: Write>(cfg: VmConfig, reader: R, writer: W
 fn run_mcp_with_store<R: BufRead, W: Write>(
     cfg: VmConfig,
     snapshot_dir: Option<PathBuf>,
-    reader: R,
+    mut reader: R,
     mut writer: W,
 ) -> Result<()> {
     let path = snapshot_dir.unwrap_or_else(|| {
@@ -615,9 +675,24 @@ fn run_mcp_with_store<R: BufRead, W: Write>(
             .join("snapshots")
     });
     let mut state = McpState::new(cfg, SnapshotStore::open(&path)?);
-    for line in reader.lines() {
-        let line = match line {
-            Ok(l) => l,
+    loop {
+        let line = match read_bounded_line(&mut reader, MAX_MCP_LINE_BYTES) {
+            Ok(BoundedLine::Eof) => break,
+            Ok(BoundedLine::TooLong) => {
+                let resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {
+                        "code": -32600,
+                        "message": format!("Request line exceeds {} MiB limit", MAX_MCP_LINE_BYTES / (1024 * 1024))
+                    }
+                });
+                serde_json::to_writer(&mut writer, &resp)?;
+                writer.write_all(b"\n")?;
+                writer.flush()?;
+                continue;
+            }
+            Ok(BoundedLine::Line(l)) => l,
             Err(_) => break,
         };
         let trimmed = line.trim();
@@ -693,5 +768,30 @@ mod tests {
                 .contains("regular snapshot file")
         );
         Ok(())
+    }
+
+    #[test]
+    fn bounded_line_rejects_oversized_frames_and_recovers() {
+        let input = b"oversized-line-exceeding-limit\n{\"ok\":true}\n";
+        let mut reader = io::BufReader::new(&input[..]);
+        assert!(matches!(
+            read_bounded_line(&mut reader, 16).unwrap(),
+            BoundedLine::TooLong
+        ));
+        match read_bounded_line(&mut reader, 16).unwrap() {
+            BoundedLine::Line(line) => assert_eq!(line.trim(), "{\"ok\":true}"),
+            _ => panic!("expected recovery on subsequent line"),
+        }
+        assert!(matches!(
+            read_bounded_line(&mut reader, 16).unwrap(),
+            BoundedLine::Eof
+        ));
+    }
+
+    #[test]
+    fn timeout_ms_is_clamped_within_bounds() {
+        assert_eq!(clamp_timeout_ms(0), 1);
+        assert_eq!(clamp_timeout_ms(30_000), 30_000);
+        assert_eq!(clamp_timeout_ms(u64::MAX), MAX_MCP_TIMEOUT_MS);
     }
 }

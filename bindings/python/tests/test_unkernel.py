@@ -270,3 +270,83 @@ def test_time_warp_on_vm_and_snapshot_branch():
         a, b = map(float, r.stdout_text.strip().split())
         assert b - a >= 40.0
         assert wall < 10.0
+
+
+def test_vm_and_pool_drop_with_audit_callback_do_not_deadlock_gil():
+    import gc
+
+    vm_events = []
+    vm = unkernel_rs.Vm(on_audit=vm_events.append)
+    assert vm.exec(["true"]).ok
+    snap = vm.snapshot()
+    del vm
+    gc.collect()
+    assert any(e.get("event") == "proc.exec" for e in vm_events)
+
+    pool_events = []
+    pool = snap.warm_pool(1, on_audit=pool_events.append)
+    del pool
+    gc.collect()
+
+
+def test_port_forwards_keep_outbound_egress_blocked_by_default():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        host_port = sock.getsockname()[1]
+
+    events = []
+    with unkernel_rs.Vm(
+        port_forwards=[f"127.0.0.1:{host_port}:8000"],
+        audit=True,
+        on_audit=events.append,
+    ) as vm:
+        vm.shell(
+            "wget -T 2 -qO- http://example.com 2>/dev/null || true; "
+            "nc -w 2 1.1.1.1 443 2>/dev/null || true"
+        )
+
+    net_events = [e for e in events if str(e.get("event", "")).startswith("net.")]
+    assert net_events, "expected audited blocked outbound network events"
+    assert all(e.get("decision") != "allow" for e in net_events), f"unexpected allow: {net_events}"
+    assert any(
+        e.get("event") == "net.dns"
+        and e.get("domain") == "example.com"
+        and e.get("decision") == "deny_allowlist"
+        for e in net_events
+    )
+    assert any(
+        e.get("event") == "net.connect"
+        and e.get("ip") == "1.1.1.1"
+        and e.get("decision") == "deny_allowlist"
+        for e in net_events
+    )
+
+
+def test_snapshot_branch_preserves_parent_allow_hosts():
+    with unkernel_rs.Vm(
+        net=True,
+        allow_hosts=["allowed.invalid"],
+    ) as parent:
+        snap = parent.snapshot()
+
+    audit_events = []
+    with snap.branch(on_audit=audit_events.append) as branch:
+        branch.shell("wget -T 2 -qO- http://blocked.invalid/ 2>/dev/null || true")
+
+    assert any(
+        e.get("event") == "net.dns"
+        and e.get("domain") == "blocked.invalid"
+        and e.get("decision") == "deny_allowlist"
+        for e in audit_events
+    ), f"expected parent allow_hosts on audit-overridden branch, got: {audit_events}"
+
+    tls_events = []
+    with snap.branch(vmi_tls=True, on_audit=tls_events.append) as branch_tls:
+        branch_tls.shell("wget -T 2 -qO- http://blocked.invalid/ 2>/dev/null || true")
+
+    assert any(
+        e.get("event") == "net.dns"
+        and e.get("domain") == "blocked.invalid"
+        and e.get("decision") == "deny_allowlist"
+        for e in tls_events
+    ), f"expected parent allow_hosts on vmi_tls-overridden branch, got: {tls_events}"
