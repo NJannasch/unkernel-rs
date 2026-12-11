@@ -13,7 +13,7 @@ use crate::kwtty::{
 };
 use crate::monitor::{ApprovalDecision, ApprovalRequest, Monitor, MonitorConfig, PauseController};
 use crate::net::{
-    GUEST_IP, GUEST_MAC_DEFAULT, NetConfig, NetDevice, NetStack, NetStackDevice,
+    GUEST_IP, GUEST_MAC_DEFAULT, NetConfig, NetDevice, NetDeviceFactory, NetStack, NetStackDevice,
     bind_port_forwards, load_host_resolvers,
 };
 use crate::sandbox::{
@@ -198,6 +198,11 @@ pub struct VmConfig {
     /// Optional virtual Layer-2 switch port for multi-VM labs (enables guest `eth0` even when
     /// outbound NAT `net.enabled` is false).
     pub switch: Option<SwitchAttachment>,
+    /// Optional custom guest `eth0` device built at boot (enables guest `eth0` like `switch`).
+    /// Cannot be combined with `switch`, with NAT networking enabled through `net`, or with
+    /// `monitor.ask_net`. The VM drops the factory after boot, so snapshots do not keep it: pass
+    /// a factory again in [`RestoreOptions::net_device`] to give a restored VM a host device.
+    pub net_device: Option<NetDeviceFactory>,
     /// Host-side audit telemetry, interactive approval gates, and freeze-on-ask policy.
     pub monitor: MonitorConfig,
     pub vm_timeout: Option<Duration>,
@@ -235,6 +240,7 @@ impl Default for VmConfig {
             workspace_snapshots: Vec::new(),
             net: NetConfig::default(),
             switch: None,
+            net_device: None,
             monitor: MonitorConfig::default(),
             vm_timeout: None,
             time_warp: false,
@@ -628,6 +634,75 @@ impl PortableRamHeader {
     }
 }
 
+/// Host-side settings to replace when restoring a [`RamSnapshot`].
+///
+/// Fields left as `None` keep the value saved in the snapshot. Build it with
+/// [`RestoreOptions::default`] or [`RestoreOptions::new`] and the builder methods.
+///
+/// # Guest network after restore
+///
+/// `kw_resume` skips kernel driver probe, so the restored guest only has `eth0` if the VM that
+/// took the snapshot booted with a network device (`net`, `switch` or `net_device`). The new
+/// device only replaces the host side of `eth0`. The guest kernel RAM still holds the MAC and IP
+/// address of the snapshotted VM. Every clone from one snapshot therefore starts with the same
+/// guest MAC and IP. Reconfigure them inside the guest (for example with `ip link set eth0
+/// address ...` and `ip addr`), or translate them in a custom [`NetDevice`].
+///
+/// # Mounts after restore
+///
+/// The restored VM attaches a fresh 9P server and mounts `mounts` after `kw_resume`. Per-node
+/// mounts work when their guest paths were not mounted at snapshot time. A 9P superblock that was
+/// already mounted in the snapshotted guest cannot be swapped in place. Take the base snapshot
+/// without mounts, or mount each node's directories at new guest paths.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct RestoreOptions {
+    /// Replace the NAT network configuration.
+    pub net: Option<NetConfig>,
+    /// Attach the restored VM to this switch port. Setting `switch` or `net_device` replaces
+    /// both saved attachments, and setting both makes the restore fail.
+    pub switch: Option<SwitchAttachment>,
+    /// Build a custom guest network device for the restored VM. The restore fails if the
+    /// effective `net` or `monitor` still enables NAT networking or `ask_net`. For a snapshot
+    /// taken from a NAT VM, also set `net` to [`NetConfig::default`].
+    pub net_device: Option<NetDeviceFactory>,
+    /// Replace the monitoring and approval policy.
+    pub monitor: Option<MonitorConfig>,
+    /// Replace the host directories mounted after restore.
+    pub mounts: Option<Vec<MountSpec>>,
+}
+
+impl RestoreOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn net(mut self, net: NetConfig) -> Self {
+        self.net = Some(net);
+        self
+    }
+
+    pub fn switch(mut self, switch: SwitchAttachment) -> Self {
+        self.switch = Some(switch);
+        self
+    }
+
+    pub fn net_device(mut self, factory: NetDeviceFactory) -> Self {
+        self.net_device = Some(factory);
+        self
+    }
+
+    pub fn monitor(mut self, monitor: MonitorConfig) -> Self {
+        self.monitor = Some(monitor);
+        self
+    }
+
+    pub fn mounts(mut self, mounts: Vec<MountSpec>) -> Self {
+        self.mounts = Some(mounts);
+        self
+    }
+}
+
 /// Full live-RAM kernel checkpoint captured via `unkernel`'s cooperative `wasm_snapshot_point`
 /// ABI and restored directly via `kw_resume` (skipping Linux kernel boot and `/init`).
 ///
@@ -661,8 +736,41 @@ impl RamSnapshot {
     }
 
     /// Restore a live Linux VM from this RAM checkpoint via `kw_resume` (skips kernel boot).
+    ///
+    /// Same as [`RamSnapshot::restore_with_options`] with only `net` and `monitor` set.
     pub fn restore(&self, net: Option<NetConfig>, monitor: Option<MonitorConfig>) -> Result<Vm> {
-        Vm::restore_ram_snapshot(self, net, monitor)
+        self.restore_with_options(RestoreOptions {
+            net,
+            monitor,
+            ..RestoreOptions::default()
+        })
+    }
+
+    /// Restore a live Linux VM from this RAM checkpoint via `kw_resume`, replacing the
+    /// host-side settings given in `opts`. See [`RestoreOptions`] for the restore caveats.
+    ///
+    /// One snapshot can be restored many times, for example to clone several lab nodes that
+    /// each have their own [`SwitchAttachment`] or [`NetDeviceFactory`].
+    pub fn restore_with_options(&self, opts: RestoreOptions) -> Result<Vm> {
+        Vm::boot_internal(self.restore_config(opts), Some(self), None)
+    }
+
+    fn restore_config(&self, opts: RestoreOptions) -> VmConfig {
+        let mut cfg = self.base_config.clone();
+        if let Some(net) = opts.net {
+            cfg.net = net;
+        }
+        if opts.switch.is_some() || opts.net_device.is_some() {
+            cfg.switch = opts.switch;
+            cfg.net_device = opts.net_device;
+        }
+        if let Some(monitor) = opts.monitor {
+            cfg.monitor = monitor;
+        }
+        if let Some(mounts) = opts.mounts {
+            cfg.mounts = mounts;
+        }
+        cfg
     }
 
     /// Save this live-RAM checkpoint to a gzip-compressed `.ukram` file on disk.
@@ -2803,14 +2911,7 @@ impl Vm {
         net: Option<NetConfig>,
         monitor: Option<MonitorConfig>,
     ) -> Result<Self> {
-        let mut cfg = snap.base_config.clone();
-        if let Some(n) = net {
-            cfg.net = n;
-        }
-        if let Some(m) = monitor {
-            cfg.monitor = m;
-        }
-        Self::boot_internal(cfg, Some(snap), None)
+        snap.restore(net, monitor)
     }
 
     fn boot_internal(
@@ -2828,12 +2929,28 @@ impl Vm {
                 cfg.memory_mib
             );
         }
+        if cfg.net_device.is_some() && cfg.switch.is_some() {
+            bail!("VmConfig.net_device and VmConfig.switch are mutually exclusive");
+        }
         let forwards = bind_port_forwards(&cfg.net.port_forwards)?;
+        let net_enabled = cfg.net.enabled
+            || cfg.net.deny_all_egress
+            || cfg.net.sinkhole
+            || !cfg.net.allow_hosts.is_empty()
+            || !forwards.is_empty()
+            || cfg.net.vmi_tls
+            || cfg.net.mitm_tls
+            || cfg.monitor.ask_net;
+        if net_enabled && cfg.net_device.is_some() {
+            bail!("VmConfig.net_device cannot be combined with NAT networking settings in net");
+        }
 
-        // Keep the effective runtime policy and clear transient snapshot payloads.
+        // Keep the effective runtime policy and clear transient snapshot payloads. Drop the
+        // network device factory so snapshots never retain its closure.
         let mut boot_config = cfg.clone();
         boot_config.data_disk_snapshot_state = None;
         boot_config.workspace_snapshots.clear();
+        boot_config.net_device = None;
 
         let engine = shared_engine()?;
 
@@ -2901,14 +3018,6 @@ impl Vm {
         }
 
         // Pre-read host DNS resolvers BEFORE Landlock locks down /etc
-        let net_enabled = cfg.net.enabled
-            || cfg.net.deny_all_egress
-            || cfg.net.sinkhole
-            || !cfg.net.allow_hosts.is_empty()
-            || !forwards.is_empty()
-            || cfg.net.vmi_tls
-            || cfg.net.mitm_tls
-            || cfg.monitor.ask_net;
         let allow_outbound_tcp = compute_allow_outbound_tcp(&cfg);
         let host_resolvers = if net_enabled {
             load_host_resolvers()
@@ -3144,7 +3253,12 @@ impl Vm {
         let mitm_ca_pem = mitm_ca.as_ref().map(|ca| ca.ca_cert_pem().to_string());
 
         // Construct NetStack (with pre-bound PortForward listeners) BEFORE Landlock takes effect.
-        if let Some(att) = cfg.switch.clone() {
+        if let Some(factory) = &cfg.net_device {
+            let device = factory
+                .create(state.irq_callback(IRQ_NET_BIT))
+                .context("create custom net device")?;
+            *state.net.lock().unwrap() = Some(device);
+        } else if let Some(att) = cfg.switch.clone() {
             let raise_irq = state.irq_callback(IRQ_NET_BIT);
             let port = att.switch.add_port(
                 att.node_name.clone(),
@@ -4019,6 +4133,152 @@ impl Drop for VmPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct NullNetDevice;
+
+    impl NetDevice for NullNetDevice {
+        fn mac(&self) -> [u8; 6] {
+            [0x02, 0, 0, 0, 0, 1]
+        }
+        fn rx_len(&self) -> usize {
+            0
+        }
+        fn recv_frame(&self) -> Option<Vec<u8>> {
+            None
+        }
+        fn send_frame(&self, _frame: &[u8]) {}
+        fn shutdown(&self) {}
+    }
+
+    fn null_net_device() -> NetDeviceFactory {
+        NetDeviceFactory::new(|_raise_irq| Ok(Arc::new(NullNetDevice) as Arc<dyn NetDevice>))
+    }
+
+    fn test_switch(node: &str) -> SwitchAttachment {
+        let (mac, ip) = crate::VirtualSwitch::allocate_identity(0);
+        SwitchAttachment {
+            switch: crate::VirtualSwitch::new("switch0"),
+            node_name: node.to_string(),
+            mac,
+            ip,
+        }
+    }
+
+    fn test_ram_snapshot(base_config: VmConfig) -> RamSnapshot {
+        RamSnapshot {
+            base_config,
+            vmi_offsets: None,
+            memory_bytes: 48 << 20,
+            monotonic_ns: 0,
+            vsock_init: None,
+            pages: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn vm_config_with_net_device_stays_clone_and_debug() {
+        let cfg = VmConfig {
+            net_device: Some(null_net_device()),
+            ..VmConfig::default()
+        };
+        let copy = cfg.clone();
+        assert!(format!("{copy:?}").contains("net_device: Some(NetDeviceFactory { .. })"));
+        let device = copy.net_device.unwrap().create(Arc::new(|| {})).unwrap();
+        assert_eq!(device.mac(), [0x02, 0, 0, 0, 0, 1]);
+    }
+
+    #[test]
+    fn restore_options_replace_only_given_settings() {
+        let base_mount = MountSpec::parse("/tmp/base:/mnt/base:ro").unwrap();
+        let snap = test_ram_snapshot(VmConfig {
+            switch: Some(test_switch("base")),
+            mounts: vec![base_mount.clone()],
+            ..VmConfig::default()
+        });
+
+        let kept = snap.restore_config(RestoreOptions::default());
+        assert_eq!(kept.switch.unwrap().node_name, "base");
+        assert!(kept.net_device.is_none());
+        assert_eq!(kept.mounts[0].guest_path, base_mount.guest_path);
+
+        let node_mount = MountSpec::parse("/tmp/node1:/mnt/node:rw").unwrap();
+        let monitor = MonitorConfig {
+            ask_net: true,
+            ..MonitorConfig::default()
+        };
+        let custom = snap.restore_config(
+            RestoreOptions::new()
+                .net_device(null_net_device())
+                .monitor(monitor)
+                .mounts(vec![node_mount]),
+        );
+        assert!(
+            custom.switch.is_none(),
+            "net_device replaces the saved switch"
+        );
+        assert!(custom.net_device.is_some());
+        assert!(custom.monitor.ask_net);
+        assert_eq!(custom.mounts.len(), 1);
+        assert_eq!(custom.mounts[0].guest_path, "/mnt/node");
+
+        let nat_snap = test_ram_snapshot(VmConfig {
+            net: NetConfig {
+                enabled: true,
+                ..NetConfig::default()
+            },
+            ..VmConfig::default()
+        });
+        let err = nat_snap
+            .restore_with_options(RestoreOptions::new().net_device(null_net_device()))
+            .err()
+            .expect("a saved NAT config must be replaced to use net_device");
+        assert!(err.to_string().contains("NAT networking"), "{err}");
+        let air_gapped = nat_snap.restore_config(
+            RestoreOptions::new()
+                .net(NetConfig::default())
+                .net_device(null_net_device()),
+        );
+        assert!(!air_gapped.net.enabled && air_gapped.net_device.is_some());
+
+        let switched = snap.restore_config(RestoreOptions::new().switch(test_switch("node2")));
+        assert_eq!(switched.switch.unwrap().node_name, "node2");
+        assert!(switched.net_device.is_none());
+    }
+
+    #[test]
+    fn net_device_rejects_switch_and_nat_before_boot() {
+        let err = Vm::boot(VmConfig {
+            switch: Some(test_switch("node1")),
+            net_device: Some(null_net_device()),
+            ..VmConfig::default()
+        })
+        .err()
+        .expect("switch and net_device must be mutually exclusive");
+        assert!(err.to_string().contains("mutually exclusive"), "{err}");
+
+        let err = Vm::boot(VmConfig {
+            net: NetConfig {
+                enabled: true,
+                ..NetConfig::default()
+            },
+            net_device: Some(null_net_device()),
+            ..VmConfig::default()
+        })
+        .err()
+        .expect("net_device must not be combined with NAT networking");
+        assert!(err.to_string().contains("NAT networking"), "{err}");
+
+        let snap = test_ram_snapshot(VmConfig::default());
+        let err = snap
+            .restore_with_options(
+                RestoreOptions::new()
+                    .switch(test_switch("node1"))
+                    .net_device(null_net_device()),
+            )
+            .err()
+            .expect("restore must reject switch and net_device together");
+        assert!(err.to_string().contains("mutually exclusive"), "{err}");
+    }
 
     #[test]
     fn guest_buffers_respect_memory_and_per_call_limits() {

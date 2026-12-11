@@ -354,6 +354,7 @@ impl CommonVmArgs {
                 mitm_insecure_upstream: self.mitm_insecure_upstream,
             },
             switch: None,
+            net_device: None,
             monitor: MonitorConfig {
                 audit_callback,
                 audit_file,
