@@ -28,7 +28,9 @@ pub use cache::{
 };
 pub use disk::DiskSnapshot;
 pub use fs9p::{WorkspaceDiff, WorkspaceSnapshot};
-pub use host::{BootTimings, MountSpec, RamSnapshot, Vm, VmConfig, VmPool, VmSnapshot};
+pub use host::{
+    BootTimings, MountSpec, RamSnapshot, RestoreOptions, Vm, VmConfig, VmPool, VmSnapshot,
+};
 pub use jit::JitStats;
 pub use kwtty::{ExecOptions, ExecResult};
 pub use mcp::{run_mcp_stdio, run_mcp_with_io};
@@ -37,7 +39,7 @@ pub use monitor::{
     Monitor, MonitorConfig, PauseController, is_sensitive_path, open_audit_file,
     terminal_approval_callback,
 };
-pub use net::{NetConfig, NetDevice, PortForward};
+pub use net::{NetConfig, NetDevice, NetDeviceFactory, PortForward};
 pub use sandbox::{SandboxPathGrant, SandboxStatus, peak_rss_mib};
 pub use switch::{MacTableEntry, SwitchAttachment, SwitchPort, SwitchPortStats, VirtualSwitch};
 pub use tls_inspect::{MitmCa, VmiTlsContext};

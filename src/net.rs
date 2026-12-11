@@ -59,6 +59,40 @@ pub trait NetDevice: Send + Sync {
     fn shutdown(&self);
 }
 
+type NetDeviceFactoryFn = dyn Fn(RaiseIrqFn) -> wasmtime::Result<Arc<dyn NetDevice>> + Send + Sync;
+
+/// Builds a custom guest [`NetDevice`] for [`crate::VmConfig::net_device`] or
+/// [`crate::RestoreOptions::net_device`].
+///
+/// The VM calls the factory once per boot or restore. It passes a `raise_irq` callback that
+/// signals the guest network interrupt. Call it after queueing a frame for
+/// [`NetDevice::recv_frame`]. The VM calls [`NetDevice::shutdown`] when it stops.
+///
+/// A VM does not keep the factory after boot, so a [`crate::VmSnapshot`] or
+/// [`crate::RamSnapshot`] never holds the closure or the values that it captures.
+#[derive(Clone)]
+pub struct NetDeviceFactory(Arc<NetDeviceFactoryFn>);
+
+impl NetDeviceFactory {
+    pub fn new<F>(factory: F) -> Self
+    where
+        F: Fn(RaiseIrqFn) -> wasmtime::Result<Arc<dyn NetDevice>> + Send + Sync + 'static,
+    {
+        Self(Arc::new(factory))
+    }
+
+    /// Create a device wired to `raise_irq`.
+    pub fn create(&self, raise_irq: RaiseIrqFn) -> wasmtime::Result<Arc<dyn NetDevice>> {
+        (self.0)(raise_irq)
+    }
+}
+
+impl std::fmt::Debug for NetDeviceFactory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NetDeviceFactory").finish_non_exhaustive()
+    }
+}
+
 const RCVBUF: usize = 262_144;
 const SNDBUF_HIGH: usize = 524_288;
 const RTO_INITIAL: Duration = Duration::from_millis(800);
