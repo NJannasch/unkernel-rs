@@ -4114,12 +4114,24 @@ impl VmPool {
     /// Restore `size` VMs via `kw_resume` in parallel and replenish them in the background.
     ///
     /// Each VM gets the same restore options. A VM's hard timeout includes its time in
-    /// the pool, and its data disk follows the snapshot's existing restore semantics.
+    /// the pool; expired idle VMs are evicted and replenished automatically. When a backing
+    /// `data_disk` is attached, it must use copy-on-write (`data_disk_snapshot`) or read-only
+    /// mode (`data_disk_ro`) so pooled VMs do not write concurrently to the same image.
     pub fn from_ram_snapshot(
         snapshot: RamSnapshot,
         size: usize,
         options: RestoreOptions,
     ) -> Result<Self> {
+        let cfg = snapshot.restore_config(options.clone());
+        if cfg.data_disk.is_some()
+            && !cfg.data_disk_snapshot
+            && !cfg.data_disk_ro
+            && cfg.data_disk_snapshot_state.is_none()
+        {
+            bail!(
+                "VmPool::from_ram_snapshot requires data_disk_snapshot (copy-on-write) or data_disk_ro when a data_disk is attached"
+            );
+        }
         Self::from_source(size, move || snapshot.restore_with_options(options.clone()))
     }
 
@@ -4189,15 +4201,49 @@ impl VmPool {
             .name("unkernel-pool-replenish".into())
             .spawn(move || {
                 loop {
+                    let mut expired = Vec::new();
                     {
                         let mut q = bg.queue.lock().unwrap();
-                        while !q.closed && (q.ready.len() + q.inflight) >= bg.target_size {
-                            q = bg.cv.wait(q).unwrap();
+                        loop {
+                            // Evict any expired or exited VMs so the pool stays warm even when
+                            // `vm_timeout` is set and the pool sits idle between acquires.
+                            let mut i = 0;
+                            while i < q.ready.len() {
+                                if !Self::is_ready(&q.ready[i]) {
+                                    if let Some(vm) = q.ready.remove(i) {
+                                        expired.push(vm);
+                                    }
+                                } else {
+                                    i += 1;
+                                }
+                            }
+                            if q.closed || (q.ready.len() + q.inflight) < bg.target_size {
+                                break;
+                            }
+                            let next_deadline =
+                                q.ready.iter().filter_map(|vm| vm.state.vm_deadline).min();
+                            if let Some(deadline) = next_deadline {
+                                let wait_for = deadline.saturating_duration_since(Instant::now());
+                                if wait_for.is_zero() {
+                                    continue;
+                                }
+                                let (guard, _) = bg.cv.wait_timeout(q, wait_for).unwrap();
+                                q = guard;
+                            } else {
+                                q = bg.cv.wait(q).unwrap();
+                            }
                         }
                         if q.closed {
+                            drop(q);
+                            for vm in expired {
+                                vm.shutdown();
+                            }
                             break;
                         }
                         q.inflight += 1;
+                    }
+                    for vm in expired {
+                        vm.shutdown();
                     }
 
                     let booted = (bg.create)();
@@ -4370,6 +4416,24 @@ mod tests {
         let cfg = snap.restore_config(RestoreOptions::new().offline(false).vm_timeout(new));
         assert!(!cfg.offline);
         assert_eq!(cfg.vm_timeout, Some(new));
+    }
+
+    #[test]
+    fn ram_snapshot_pool_rejects_mutable_shared_data_disk() {
+        let snap = test_ram_snapshot(VmConfig {
+            data_disk: Some(PathBuf::from("/tmp/shared-mutable.ext4")),
+            data_disk_snapshot: false,
+            data_disk_ro: false,
+            ..VmConfig::default()
+        });
+        let err = match VmPool::from_ram_snapshot(snap, 1, RestoreOptions::default()) {
+            Ok(_) => panic!("mutable shared data_disk should be rejected"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("data_disk_snapshot"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

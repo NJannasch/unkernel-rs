@@ -2385,6 +2385,41 @@ fn ram_snapshot_pool_replenishes_clean_clones() {
 }
 
 #[test]
+fn ram_snapshot_pool_replenishes_expired_vms_in_background() {
+    use unkernel_rs::{RestoreOptions, VmPool};
+
+    let vm = Vm::boot(test_vm_config()).expect("boot VM");
+    let snap = vm.ram_snapshot().expect("capture live RAM snapshot");
+    vm.shutdown();
+
+    let opts = RestoreOptions::new()
+        .offline(true)
+        .vm_timeout(Duration::from_secs(2));
+    let pool = VmPool::from_ram_snapshot(snap, 1, opts).expect("warm RAM pool with timeout");
+    assert_eq!(pool.available(), 1);
+
+    // Wait past the initial pooled VM's hard lifetime without calling acquire().
+    // The background replenisher should evict the expired VM and replace it automatically.
+    std::thread::sleep(Duration::from_millis(2300));
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while pool.available() == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(
+        pool.available(),
+        1,
+        "background replenisher did not replace expired VM"
+    );
+
+    let fresh = pool.acquire().expect("acquire replenished VM");
+    let result = fresh.exec(&ExecOptions::shell("echo fresh")).unwrap();
+    assert_eq!(result.exit_code, Some(0));
+    assert_eq!(result.stdout_lossy().trim(), "fresh");
+    pool.shutdown();
+}
+
+#[test]
 fn ram_snapshot_rechecks_data_disk_at_restore() {
     let temp = TempDir::new().unwrap();
     let disk = temp.path().join("base.ext4");
