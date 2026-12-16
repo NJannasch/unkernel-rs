@@ -2339,6 +2339,52 @@ fn vm_pool_acquires_warm_branch_in_under_50ms() {
 }
 
 #[test]
+fn ram_snapshot_pool_replenishes_clean_clones() {
+    use unkernel_rs::{RestoreOptions, VmPool};
+
+    let vm = Vm::boot(test_vm_config()).expect("boot VM");
+    let setup = vm
+        .exec(&ExecOptions::shell("echo original > /tmp/pool"))
+        .unwrap();
+    assert_eq!(setup.exit_code, Some(0));
+    let snap = vm.ram_snapshot().expect("capture live RAM snapshot");
+    vm.shutdown();
+
+    let opts = RestoreOptions::new().offline(true);
+    let t_direct = Instant::now();
+    let direct = snap
+        .restore_with_options(opts.clone())
+        .expect("direct restore");
+    let direct_ms = t_direct.elapsed().as_secs_f64() * 1000.0;
+    direct.shutdown();
+
+    let pool = VmPool::from_ram_snapshot(snap, 1, opts).expect("warm RAM pool");
+    assert_eq!(pool.available(), 1);
+    let t_acq = Instant::now();
+    let first = pool.acquire().expect("acquire first restored clone");
+    let acq_ms = t_acq.elapsed().as_secs_f64() * 1000.0;
+    eprintln!("[ram_snapshot_pool] direct_restore={direct_ms:.2}ms, pool_acquire={acq_ms:.3}ms");
+    let result = first
+        .exec(&ExecOptions::shell(
+            "cat /tmp/pool; echo changed > /tmp/pool",
+        ))
+        .unwrap();
+    assert_eq!(result.stdout_lossy().trim(), "original");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while pool.available() == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(pool.available(), 1, "background restore did not finish");
+    let second = pool.acquire().expect("acquire replenished clone");
+    let result = second.exec(&ExecOptions::shell("cat /tmp/pool")).unwrap();
+    assert_eq!(result.exit_code, Some(0));
+    assert_eq!(result.stdout_lossy().trim(), "original");
+    pool.shutdown();
+    assert!(pool.acquire().is_err());
+}
+
+#[test]
 fn ram_snapshot_and_kw_resume_restores_tmpfs_state_and_file_roundtrip() {
     check_ram_snapshot_roundtrip(1);
 }
