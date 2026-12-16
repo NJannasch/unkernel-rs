@@ -5,7 +5,7 @@
 use crate::cache::{
     DEFAULT_UNKERNEL_VERSION, KernelCacheMode, default_cache_dir, prepare_artifacts_for_cpus,
 };
-use crate::disk::{BlockDevice, DiskSnapshot, create_disk_from_kwsparse};
+use crate::disk::{BlockDevice, DiskIdentity, DiskSnapshot, create_disk_from_kwsparse};
 use crate::fs9p::{P9_VSOCK_PORT, P9Server, WorkspaceDiff, WorkspaceSnapshot};
 use crate::jit::{JitStats, SharedJitState, TaskJitState};
 use crate::kwtty::{
@@ -584,6 +584,7 @@ fn block_result(result: std::io::Result<()>) -> i32 {
 const RAM_SNAPSHOT_MAGIC: &[u8; 6] = b"UKRM1\0";
 // A single-CPU reader would silently discard the secondary CPUs' state.
 const SMP_RAM_SNAPSHOT_MAGIC: &[u8; 6] = b"UKRM2\0";
+const RAW_RAM_SNAPSHOT_MAGIC: &[u8; 6] = b"UKRM3\0";
 // Fits alternating used/free 4 KiB pages at the maximum supported VM size.
 const MAX_RAM_HEADER_BYTES: usize = 8 << 20;
 
@@ -606,6 +607,8 @@ struct PortableRamHeader {
     #[serde(default)]
     vmi_offsets: Option<TaskStructOffsets>,
     run_meta: Vec<(u64, usize)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    data_disk_identity: Option<DiskIdentity>,
 }
 
 impl PortableRamHeader {
@@ -711,6 +714,7 @@ impl RestoreOptions {
 #[derive(Clone)]
 pub struct RamSnapshot {
     base_config: VmConfig,
+    data_disk_identity: Option<DiskIdentity>,
     vmi_offsets: Option<TaskStructOffsets>,
     pub memory_bytes: usize,
     pub monotonic_ns: u64,
@@ -775,10 +779,20 @@ impl RamSnapshot {
 
     /// Save this live-RAM checkpoint to a gzip-compressed `.ukram` file on disk.
     pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
+        self.save_archive(path.as_ref(), false)
+    }
+
+    /// Save an uncompressed, checksummed `.ukram` file for fast local loading.
+    ///
+    /// The file can be larger than a gzip archive and requires a reader with UKRM3 support.
+    pub fn save_uncompressed(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
+        self.save_archive(path.as_ref(), true)
+    }
+
+    fn save_archive(&self, path: &std::path::Path, uncompressed: bool) -> Result<()> {
         use flate2::Compression;
         use flate2::write::GzEncoder;
 
-        let path = path.as_ref();
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -795,6 +809,7 @@ impl RamSnapshot {
             distro_file: self.base_config.distro_file.clone(),
             bundle_file: self.base_config.bundle_file.clone(),
             vmi_offsets: self.vmi_offsets,
+            data_disk_identity: self.data_disk_identity.clone(),
             run_meta: self.pages.iter().map(|(off, b)| (*off, b.len())).collect(),
         };
         header.validate_pages()?;
@@ -804,22 +819,39 @@ impl RamSnapshot {
         }
         let f = std::fs::File::create(path)
             .with_context(|| format!("create RAM snapshot file {}", path.display()))?;
-        let mut gz = GzEncoder::new(std::io::BufWriter::new(f), Compression::fast());
-        gz.write_all(if self.base_config.cpus > 1 {
-            SMP_RAM_SNAPSHOT_MAGIC
+        let writer = std::io::BufWriter::new(f);
+        if uncompressed {
+            let mut crc = flate2::CrcWriter::new(writer);
+            self.write_archive(&mut crc, RAW_RAM_SNAPSHOT_MAGIC, &header_bytes)?;
+            let sum = crc.crc().sum();
+            let mut writer = crc.into_inner();
+            writer.write_all(&sum.to_le_bytes())?;
+            writer.flush()?;
         } else {
-            RAM_SNAPSHOT_MAGIC
-        })?;
-        gz.write_all(&(header_bytes.len() as u32).to_le_bytes())?;
-        gz.write_all(&header_bytes)?;
-        for (_, data) in &self.pages {
-            gz.write_all(data)?;
+            let magic = if self.base_config.cpus > 1 {
+                SMP_RAM_SNAPSHOT_MAGIC
+            } else {
+                RAM_SNAPSHOT_MAGIC
+            };
+            let mut gz = GzEncoder::new(writer, Compression::fast());
+            self.write_archive(&mut gz, magic, &header_bytes)?;
+            gz.finish()?.flush()?;
         }
-        gz.finish()?.flush()?;
         Ok(())
     }
 
-    /// Load a portable `.ukram` live-RAM checkpoint previously written by [`RamSnapshot::save`].
+    fn write_archive(&self, mut writer: impl Write, magic: &[u8; 6], header: &[u8]) -> Result<()> {
+        writer.write_all(magic)?;
+        writer.write_all(&(header.len() as u32).to_le_bytes())?;
+        writer.write_all(header)?;
+        for (_, data) in &self.pages {
+            writer.write_all(data)?;
+        }
+        Ok(())
+    }
+
+    /// Load a checkpoint written by [`RamSnapshot::save`] or [`RamSnapshot::save_uncompressed`].
+    /// Checkpoints with a data disk identity require [`RamSnapshot::load_with_config`].
     pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self> {
         Self::load_with_config(
             path,
@@ -833,38 +865,76 @@ impl RamSnapshot {
     }
 
     /// Restore host capabilities exclusively from the caller's configuration.
+    ///
+    /// When the checkpoint records a data disk identity, the caller must supply a matching
+    /// base image. The check covers the file size and first 64 KiB. Keep the original backing
+    /// image unchanged while using the checkpoint. The RAM archive does not include disk
+    /// contents or the in-memory copy-on-write overlay.
     pub fn load_with_config(path: impl AsRef<std::path::Path>, local: &VmConfig) -> Result<Self> {
         use flate2::bufread::GzDecoder;
-        use std::io::Read;
+        use std::io::{BufRead, BufReader, Read};
 
         let path = path.as_ref();
         let f = std::fs::File::open(path)
             .with_context(|| format!("open RAM snapshot file {}", path.display()))?;
-        // Also bound the optional filename and comment in the outer gzip header.
-        let mut gz = GzDecoder::new(std::io::BufReader::new(f).take(1 << 20));
-        if gz.header().is_none() {
-            bail!("invalid or oversized gzip RAM snapshot header");
-        }
-        gz.get_mut().set_limit(u64::MAX);
-        let mut magic = [0u8; 6];
-        gz.read_exact(&mut magic)?;
-        if &magic != RAM_SNAPSHOT_MAGIC && &magic != SMP_RAM_SNAPSHOT_MAGIC {
-            bail!(
-                "invalid RAM snapshot file {} (bad magic header)",
-                path.display()
-            );
+        let mut reader = BufReader::new(f);
+        let snapshot = if reader.fill_buf()?.starts_with(&[0x1f, 0x8b]) {
+            // Also bound the optional filename and comment in the outer gzip header.
+            let mut gz = GzDecoder::new(reader.take(1 << 20));
+            if gz.header().is_none() {
+                bail!("invalid or oversized gzip RAM snapshot header");
+            }
+            gz.get_mut().set_limit(u64::MAX);
+            let snapshot = Self::read_archive(&mut gz, local, None)?;
+            if gz.read(&mut [0])? != 0 || gz.into_inner().read(&mut [0])? != 0 {
+                bail!("unexpected data after RAM snapshot page runs");
+            }
+            snapshot
+        } else {
+            let file_len = reader.get_ref().metadata()?.len();
+            let mut crc = flate2::CrcReader::new(reader);
+            let snapshot = Self::read_archive(&mut crc, local, Some(file_len))?;
+            let expected = crc.crc().sum();
+            let mut reader = crc.into_inner();
+            let mut checksum = [0; 4];
+            reader.read_exact(&mut checksum)?;
+            if u32::from_le_bytes(checksum) != expected {
+                bail!("RAM snapshot checksum mismatch");
+            }
+            if reader.read(&mut [0])? != 0 {
+                bail!("unexpected data after RAM snapshot checksum");
+            }
+            snapshot
+        };
+        Ok(snapshot)
+    }
+
+    fn read_archive(
+        mut reader: impl std::io::Read,
+        local: &VmConfig,
+        raw_file_len: Option<u64>,
+    ) -> Result<Self> {
+        use std::io::Read;
+
+        let raw = raw_file_len.is_some();
+        let mut magic = [0; 6];
+        reader.read_exact(&mut magic)?;
+        if (raw && &magic != RAW_RAM_SNAPSHOT_MAGIC)
+            || (!raw && &magic != RAM_SNAPSHOT_MAGIC && &magic != SMP_RAM_SNAPSHOT_MAGIC)
+        {
+            bail!("invalid RAM snapshot magic header");
         }
         let mut len_buf = [0u8; 4];
-        gz.read_exact(&mut len_buf)?;
+        reader.read_exact(&mut len_buf)?;
         let header_len = u32::from_le_bytes(len_buf) as usize;
         if header_len > MAX_RAM_HEADER_BYTES {
             bail!("RAM snapshot header exceeds format limit");
         }
         let mut header_bytes = vec![0u8; header_len];
-        gz.read_exact(&mut header_bytes)?;
+        reader.read_exact(&mut header_bytes)?;
         let header: PortableRamHeader = serde_json::from_slice(&header_bytes)?;
         if !(1..=MAX_VCPUS).contains(&header.cpus)
-            || (header.cpus > 1) != (&magic == SMP_RAM_SNAPSHOT_MAGIC)
+            || (!raw && (header.cpus > 1) != (&magic == SMP_RAM_SNAPSHOT_MAGIC))
         {
             bail!("invalid CPU count {} for RAM snapshot format", header.cpus);
         }
@@ -876,16 +946,39 @@ impl RamSnapshot {
         if header.cpus > local.cpus || header.memory_bytes >> 20 > local.memory_mib as usize {
             bail!("RAM checkpoint exceeds the configured CPU or memory limit");
         }
-        let mut pages = Vec::with_capacity(header.run_meta.len());
-        for (off, len) in header.run_meta {
-            let mut buf = Vec::new();
-            if gz.by_ref().take(len as u64).read_to_end(&mut buf)? != len {
-                bail!("truncated RAM snapshot page run");
+        if let Some(expected) = &header.data_disk_identity {
+            let actual = if let Some(disk) = &local.data_disk_snapshot_state {
+                BlockDevice::from_snapshot(disk)?.identity()?
+            } else if let Some(path) = &local.data_disk {
+                DiskIdentity::read(&std::fs::File::open(path).with_context(|| {
+                    format!("open RAM checkpoint data disk {}", path.display())
+                })?)?
+            } else {
+                bail!("RAM checkpoint requires its original data disk in the local configuration");
+            };
+            if &actual != expected {
+                bail!("RAM checkpoint data disk identity mismatch");
             }
-            pages.push((off, buf));
         }
-        if gz.read(&mut [0u8; 1])? != 0 || gz.into_inner().read(&mut [0u8; 1])? != 0 {
-            bail!("unexpected data after RAM snapshot page runs");
+        let mut pages = Vec::with_capacity(header.run_meta.len());
+        if let Some(file_len) = raw_file_len {
+            let page_bytes: u64 = header.run_meta.iter().map(|&(_, len)| len as u64).sum();
+            if file_len != 6 + 4 + header_len as u64 + page_bytes + 4 {
+                bail!("uncompressed RAM snapshot length does not match its header");
+            }
+            for (off, len) in header.run_meta {
+                let mut buf = vec![0; len];
+                reader.read_exact(&mut buf)?;
+                pages.push((off, buf));
+            }
+        } else {
+            for (off, len) in header.run_meta {
+                let mut buf = Vec::new();
+                if reader.by_ref().take(len as u64).read_to_end(&mut buf)? != len {
+                    bail!("truncated RAM snapshot page run");
+                }
+                pages.push((off, buf));
+            }
         }
 
         let base_config = VmConfig {
@@ -896,6 +989,7 @@ impl RamSnapshot {
         };
         Ok(Self {
             base_config,
+            data_disk_identity: header.data_disk_identity,
             vmi_offsets: header.vmi_offsets,
             memory_bytes: header.memory_bytes,
             monotonic_ns: header.monotonic_ns,
@@ -1017,6 +1111,7 @@ struct Vcpu {
 const NO_WAIT: u64 = u64::MAX;
 
 struct CapturedRam {
+    data_disk_identity: Option<DiskIdentity>,
     memory_bytes: usize,
     monotonic_ns: u64,
     pages: Vec<(u64, Vec<u8>)>,
@@ -1040,6 +1135,7 @@ struct VmState {
     args: Vec<Vec<u8>>,
     initrd: Arc<Vec<u8>>,
     disks: Vec<BlockDevice>,
+    has_data_disk: bool,
     forward_console: bool,
     console_clients: Mutex<Vec<(u64, std::net::TcpStream)>>,
     time_warp: bool,
@@ -1666,7 +1762,19 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                 pages.push((off as u64, data));
             }
 
+            let data_disk_identity = if vm.has_data_disk {
+                match vm.disks.last().unwrap().identity() {
+                    Ok(identity) => Some(identity),
+                    Err(err) => {
+                        let _ = tx.send(Err(err.context("fingerprint RAM checkpoint data disk")));
+                        return 0;
+                    }
+                }
+            } else {
+                None
+            };
             let _ = tx.send(Ok(CapturedRam {
+                data_disk_identity,
                 memory_bytes: vm.memory_bytes,
                 monotonic_ns: vm.monotonic_ns(),
                 pages,
@@ -2881,7 +2989,6 @@ pub struct Vm {
     oci_config: Option<crate::oci::OciImageConfig>,
     _oci_staging: Option<Arc<tempfile::TempDir>>,
     boot_config: VmConfig,
-    has_data_disk: bool,
     sandbox_status: SandboxStatus,
     timings: BootTimings,
 }
@@ -2991,6 +3098,7 @@ impl Vm {
         if let Some((path, file)) = &artifacts.distro_disk {
             disks.push(BlockDevice::from_readonly_file(path, file.clone())?);
         }
+        let expected_data_disk = ram_restore.and_then(|snap| snap.data_disk_identity.as_ref());
         let mut has_data_disk = false;
         if let Some(disk_snap) = &cfg.data_disk_snapshot_state {
             let mut disk = BlockDevice::from_snapshot(disk_snap)?;
@@ -3001,6 +3109,12 @@ impl Vm {
             has_data_disk = true;
         } else if let Some(data_path) = &cfg.data_disk {
             if !data_path.exists() {
+                if expected_data_disk.is_some() {
+                    bail!(
+                        "RAM checkpoint data disk is missing: {}",
+                        data_path.display()
+                    );
+                }
                 if cfg.data_disk_ro {
                     bail!(
                         "read-only data disk does not exist: {}",
@@ -3015,6 +3129,12 @@ impl Vm {
                 cfg.data_disk_snapshot,
             )?);
             has_data_disk = true;
+        }
+
+        if let Some(expected) = expected_data_disk
+            && (!has_data_disk || &disks.last().unwrap().identity()? != expected)
+        {
+            bail!("RAM checkpoint data disk identity mismatch");
         }
 
         // Pre-read host DNS resolvers BEFORE Landlock locks down /etc
@@ -3098,6 +3218,7 @@ impl Vm {
             ],
             initrd: artifacts.initrd,
             disks,
+            has_data_disk,
             forward_console: cfg.forward_console,
             console_clients: Mutex::new(Vec::new()),
             time_warp: cfg.time_warp,
@@ -3557,7 +3678,6 @@ impl Vm {
             oci_config,
             _oci_staging: oci_staging,
             boot_config,
-            has_data_disk,
             sandbox_status,
             timings,
         })
@@ -3651,6 +3771,7 @@ impl Vm {
                 Ok(Ok(captured)) => {
                     return Ok(RamSnapshot {
                         base_config: self.boot_config.clone(),
+                        data_disk_identity: captured.data_disk_identity,
                         vmi_offsets: self.vmi.offsets(),
                         memory_bytes: captured.memory_bytes,
                         monotonic_ns: captured.monotonic_ns,
@@ -3704,7 +3825,7 @@ impl Vm {
     /// When a writable data disk is attached and the VM is running, flushes the guest ext4 page
     /// cache with `sync` first so all OS/package writes are persisted in the snapshot.
     pub fn snapshot(&self) -> Result<VmSnapshot> {
-        let disk = if self.has_data_disk {
+        let disk = if self.state.has_data_disk {
             let data_dev = self
                 .state
                 .disks
@@ -4167,6 +4288,7 @@ mod tests {
     fn test_ram_snapshot(base_config: VmConfig) -> RamSnapshot {
         RamSnapshot {
             base_config,
+            data_disk_identity: None,
             vmi_offsets: None,
             memory_bytes: 48 << 20,
             monotonic_ns: 0,
@@ -4319,11 +4441,65 @@ mod tests {
     }
 
     #[test]
+    fn raw_ram_archive_roundtrips_smp_and_checks_payload() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("raw.ukram");
+        let mut snap = test_ram_snapshot(VmConfig {
+            cpus: 2,
+            ..VmConfig::default()
+        });
+        snap.pages = vec![(PAGE_BYTES as u64, vec![17; PAGE_BYTES])];
+        snap.save_uncompressed(&path)?;
+        let restored = RamSnapshot::load(&path)?;
+        assert_eq!(restored.pages, snap.pages);
+        assert_eq!(restored.base_config.cpus, 2);
+
+        let mut bytes = std::fs::read(&path)?;
+        let len = bytes.len();
+        std::fs::write(&path, &bytes[..len - 1])?;
+        assert!(RamSnapshot::load(&path).is_err());
+        bytes.push(0);
+        std::fs::write(&path, &bytes)?;
+        assert!(RamSnapshot::load(&path).is_err());
+        bytes.pop();
+        bytes[len - 5] ^= 1;
+        std::fs::write(&path, &bytes)?;
+        let err = RamSnapshot::load(&path).unwrap_err();
+        assert!(err.to_string().contains("checksum mismatch"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn ram_archive_checks_data_disk_in_both_formats() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let disk = temp.path().join("base.ext4");
+        let archive = temp.path().join("ram.ukram");
+        let cfg = VmConfig {
+            data_disk: Some(disk.clone()),
+            ..VmConfig::default()
+        };
+        let mut snap = test_ram_snapshot(cfg.clone());
+        std::fs::write(&disk, [1; 4096])?;
+        snap.data_disk_identity = Some(DiskIdentity::read(&std::fs::File::open(&disk)?)?);
+        for raw in [false, true] {
+            snap.save_archive(&archive, raw)?;
+            assert!(RamSnapshot::load(&archive).is_err());
+            RamSnapshot::load_with_config(&archive, &cfg)?;
+            std::fs::write(&disk, [2; 4096])?;
+            let err = RamSnapshot::load_with_config(&archive, &cfg).unwrap_err();
+            assert!(err.to_string().contains("disk identity mismatch"), "{err}");
+            std::fs::write(&disk, [1; 4096])?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn ram_archive_requires_one_complete_gzip_member() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("small.ukram");
         let snap = RamSnapshot {
             base_config: VmConfig::default(),
+            data_disk_identity: None,
             vmi_offsets: None,
             memory_bytes: 48 << 20,
             monotonic_ns: 0,
@@ -4678,6 +4854,7 @@ mod tests {
                 memory_mib: 512,
                 ..VmConfig::default()
             },
+            data_disk_identity: None,
             vmi_offsets: None,
             memory_bytes: 512 << 20,
             monotonic_ns: 0,
@@ -4723,6 +4900,7 @@ mod tests {
             args: Vec::new(),
             initrd: Arc::new(Vec::new()),
             disks: Vec::new(),
+            has_data_disk: false,
             forward_console: false,
             console_clients: Mutex::new(Vec::new()),
             time_warp: false,

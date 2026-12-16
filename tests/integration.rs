@@ -2339,6 +2339,63 @@ fn vm_pool_acquires_warm_branch_in_under_50ms() {
 }
 
 #[test]
+fn ram_snapshot_rechecks_data_disk_at_restore() {
+    let temp = TempDir::new().unwrap();
+    let disk = temp.path().join("base.ext4");
+    let cfg = VmConfig {
+        data_disk: Some(disk.clone()),
+        data_disk_snapshot: true,
+        ..test_vm_config()
+    };
+    let vm = Vm::boot(cfg.clone()).expect("boot VM with a data disk");
+    let snap = vm.ram_snapshot().expect("capture live RAM snapshot");
+    vm.shutdown();
+
+    let gzip_path = temp.path().join("ram-gzip.ukram");
+    let t0 = Instant::now();
+    snap.save(&gzip_path).unwrap();
+    let gzip_save_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let gzip_kib = std::fs::metadata(&gzip_path).unwrap().len() / 1024;
+    let t0 = Instant::now();
+    let _ = unkernel_rs::RamSnapshot::load_with_config(&gzip_path, &cfg).unwrap();
+    let gzip_load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let archive = temp.path().join("ram-raw.ukram");
+    let t0 = Instant::now();
+    snap.save_uncompressed(&archive).unwrap();
+    let raw_save_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let raw_kib = std::fs::metadata(&archive).unwrap().len() / 1024;
+    let t0 = Instant::now();
+    let loaded = unkernel_rs::RamSnapshot::load_with_config(&archive, &cfg).unwrap();
+    let raw_load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    eprintln!(
+        "[ukram] gzip: save={gzip_save_ms:.1}ms load={gzip_load_ms:.1}ms ({gzip_kib} KiB) | raw(UKRM3): save={raw_save_ms:.1}ms load={raw_load_ms:.1}ms ({raw_kib} KiB)"
+    );
+
+    loaded
+        .restore(None, None)
+        .expect("restore against original disk")
+        .shutdown();
+
+    let mut header = [0u8; 1];
+    std::fs::File::open(&disk)
+        .unwrap()
+        .read_exact(&mut header)
+        .unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&disk)
+        .unwrap()
+        .write_all(&[!header[0]])
+        .unwrap();
+    let err = loaded
+        .restore(None, None)
+        .err()
+        .expect("reject changed disk");
+    assert!(err.to_string().contains("disk identity mismatch"), "{err}");
+}
+
+#[test]
 fn ram_snapshot_and_kw_resume_restores_tmpfs_state_and_file_roundtrip() {
     check_ram_snapshot_roundtrip(1);
 }

@@ -6,6 +6,7 @@ use flate2::bufread::GzDecoder;
 use serde::de::{Error as _, SeqAccess, Visitor};
 use serde::ser::{SerializeSeq, SerializeStruct};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
@@ -556,6 +557,24 @@ impl DiskSnapshot {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct DiskIdentity {
+    size: u64,
+    header_digest: [u8; 32],
+}
+
+impl DiskIdentity {
+    pub(crate) fn read(file: &File) -> Result<Self> {
+        let size = file.metadata()?.len();
+        let mut header = vec![0; size.min(64 << 10) as usize];
+        file_read_exact_at(file, &mut header, 0)?;
+        Ok(Self {
+            size,
+            header_digest: Sha256::digest(&header).into(),
+        })
+    }
+}
+
 /// Host block device backing `/dev/wda`, `/dev/wdb`, etc.
 pub struct BlockDevice {
     base_path: PathBuf,
@@ -678,6 +697,10 @@ impl BlockDevice {
             base_file: Some(base_file),
             dirty_blocks,
         })
+    }
+
+    pub(crate) fn identity(&self) -> Result<DiskIdentity> {
+        DiskIdentity::read(&self.file)
     }
 
     pub fn flags(&self) -> u32 {
