@@ -673,6 +673,10 @@ pub struct RestoreOptions {
     pub monitor: Option<MonitorConfig>,
     /// Replace the host directories mounted after restore.
     pub mounts: Option<Vec<MountSpec>>,
+    /// Override artifact fetch policy. This is independent of guest networking.
+    pub offline: Option<bool>,
+    /// Override the hard lifetime limit, measured from VM startup.
+    pub vm_timeout: Option<Duration>,
 }
 
 impl RestoreOptions {
@@ -702,6 +706,16 @@ impl RestoreOptions {
 
     pub fn mounts(mut self, mounts: Vec<MountSpec>) -> Self {
         self.mounts = Some(mounts);
+        self
+    }
+
+    pub fn offline(mut self, offline: bool) -> Self {
+        self.offline = Some(offline);
+        self
+    }
+
+    pub fn vm_timeout(mut self, timeout: Duration) -> Self {
+        self.vm_timeout = Some(timeout);
         self
     }
 }
@@ -773,6 +787,12 @@ impl RamSnapshot {
         }
         if let Some(mounts) = opts.mounts {
             cfg.mounts = mounts;
+        }
+        if let Some(offline) = opts.offline {
+            cfg.offline = offline;
+        }
+        if let Some(timeout) = opts.vm_timeout {
+            cfg.vm_timeout = Some(timeout);
         }
         cfg
     }
@@ -3657,7 +3677,9 @@ impl Vm {
 
         // Auto-calibrate Level-3 VMI task_struct offsets directly from SharedMemory once boot +
         // initial mounts have settled so boot-time helper processes don't spam proc.exec events.
-        let _ = vmi.calibrate();
+        if vmi.offsets().is_none() {
+            let _ = vmi.calibrate();
+        }
 
         let timings = BootTimings {
             cpus: cfg.cpus,
@@ -4059,15 +4081,13 @@ struct VmPoolQueue {
 }
 
 struct VmPoolInner {
-    snapshot: VmSnapshot,
-    net: Option<NetConfig>,
-    monitor: Option<MonitorConfig>,
+    create: Arc<dyn Fn() -> Result<Vm> + Send + Sync>,
     target_size: usize,
     queue: Mutex<VmPoolQueue>,
     cv: Condvar,
 }
 
-/// Pool of pre-warmed branch [`Vm`]s created from a [`VmSnapshot`].
+/// Pool of pre-warmed [`Vm`]s created from a [`VmSnapshot`] or [`RamSnapshot`].
 ///
 /// [`VmPool::acquire`] returns a ready-to-exec Linux micro-VM in sub-millisecond time while a
 /// background thread replenishes the pool asynchronously. Dropping or calling
@@ -4086,26 +4106,51 @@ impl VmPool {
         net: Option<NetConfig>,
         monitor: Option<MonitorConfig>,
     ) -> Result<Self> {
+        Self::from_source(size, move || {
+            Vm::branch_from_snapshot(&snapshot, net.clone(), monitor.clone())
+        })
+    }
+
+    /// Restore `size` VMs via `kw_resume` in parallel and replenish them in the background.
+    ///
+    /// Each VM gets the same restore options. A VM's hard timeout includes its time in
+    /// the pool, and its data disk follows the snapshot's existing restore semantics.
+    pub fn from_ram_snapshot(
+        snapshot: RamSnapshot,
+        size: usize,
+        options: RestoreOptions,
+    ) -> Result<Self> {
+        Self::from_source(size, move || snapshot.restore_with_options(options.clone()))
+    }
+
+    fn from_source(
+        size: usize,
+        create: impl Fn() -> Result<Vm> + Send + Sync + 'static,
+    ) -> Result<Self> {
         if size == 0 {
             bail!("VmPool size must be at least 1");
         }
 
         // Pre-warm the initial `size` branches in parallel so the first `acquire()` is instant.
         let mut handles = Vec::with_capacity(size);
+        let create = Arc::new(create);
+        let mut first_err = None;
         for i in 0..size {
-            let snap = snapshot.clone();
-            let n = net.clone();
-            let m = monitor.clone();
-            handles.push(
-                std::thread::Builder::new()
-                    .name(format!("unkernel-pool-init-{i}"))
-                    .spawn(move || Vm::branch_from_snapshot(&snap, n, m))
-                    .context("spawn VmPool warmup thread")?,
-            );
+            let create = Arc::clone(&create);
+            match std::thread::Builder::new()
+                .name(format!("unkernel-pool-init-{i}"))
+                .spawn(move || create())
+                .context("spawn VmPool warmup thread")
+            {
+                Ok(handle) => handles.push(handle),
+                Err(err) => {
+                    first_err = Some(err);
+                    break;
+                }
+            }
         }
 
         let mut initial = VecDeque::with_capacity(size);
-        let mut first_err: Option<wasmtime::Error> = None;
         for h in handles {
             match h.join() {
                 Ok(Ok(vm)) => initial.push_back(vm),
@@ -4129,9 +4174,7 @@ impl VmPool {
         }
 
         let inner = Arc::new(VmPoolInner {
-            snapshot,
-            net,
-            monitor,
+            create,
             target_size: size,
             queue: Mutex::new(VmPoolQueue {
                 ready: initial,
@@ -4157,8 +4200,7 @@ impl VmPool {
                         q.inflight += 1;
                     }
 
-                    let booted =
-                        Vm::branch_from_snapshot(&bg.snapshot, bg.net.clone(), bg.monitor.clone());
+                    let booted = (bg.create)();
 
                     let mut discard: Option<Vm> = None;
                     {
@@ -4197,30 +4239,46 @@ impl VmPool {
 
     /// Acquire a ready-to-exec warm [`Vm`] from the pool.
     ///
-    /// Returns immediately (< 1 ms) whenever a pre-warmed branch is queued, and wakes the
-    /// background replenisher. If the pool is temporarily drained by burst callers, falls back
-    /// to booting a fresh branch directly without blocking the replenisher.
+    /// Returns the next queued VM immediately when it is ready and wakes the background
+    /// replenisher. Discards expired VMs and creates a fresh VM directly if the queue runs out.
     pub fn acquire(&self) -> Result<Vm> {
-        {
-            let mut q = self.inner.queue.lock().unwrap();
-            if q.closed {
-                bail!("VmPool has been shut down");
-            }
-            if let Some(vm) = q.ready.pop_front() {
+        loop {
+            let vm = {
+                let mut q = self.inner.queue.lock().unwrap();
+                if q.closed {
+                    bail!("VmPool has been shut down");
+                }
+                let Some(vm) = q.ready.pop_front() else {
+                    break;
+                };
                 self.inner.cv.notify_all();
+                vm
+            };
+            if Self::is_ready(&vm) {
                 return Ok(vm);
             }
         }
-        Vm::branch_from_snapshot(
-            &self.inner.snapshot,
-            self.inner.net.clone(),
-            self.inner.monitor.clone(),
-        )
+        (self.inner.create)()
     }
 
     /// Number of pre-warmed [`Vm`] instances currently queued and ready for instant [`VmPool::acquire`].
     pub fn available(&self) -> usize {
-        self.inner.queue.lock().unwrap().ready.len()
+        self.inner
+            .queue
+            .lock()
+            .unwrap()
+            .ready
+            .iter()
+            .filter(|vm| Self::is_ready(vm))
+            .count()
+    }
+
+    fn is_ready(vm: &Vm) -> bool {
+        !vm.state.exited.load(Ordering::Acquire)
+            && vm
+                .state
+                .vm_deadline
+                .is_none_or(|deadline| Instant::now() < deadline)
     }
 
     /// Configured target number of pre-warmed [`Vm`] instances maintained by this pool.
@@ -4295,6 +4353,23 @@ mod tests {
             vsock_init: None,
             pages: Vec::new(),
         }
+    }
+
+    #[test]
+    fn restore_options_override_offline_and_vm_timeout() {
+        let old = Duration::from_secs(15);
+        let new = Duration::from_secs(30);
+        let snap = test_ram_snapshot(VmConfig {
+            offline: true,
+            vm_timeout: Some(old),
+            ..VmConfig::default()
+        });
+        let cfg = snap.restore_config(RestoreOptions::default());
+        assert!(cfg.offline);
+        assert_eq!(cfg.vm_timeout, Some(old));
+        let cfg = snap.restore_config(RestoreOptions::new().offline(false).vm_timeout(new));
+        assert!(!cfg.offline);
+        assert_eq!(cfg.vm_timeout, Some(new));
     }
 
     #[test]
