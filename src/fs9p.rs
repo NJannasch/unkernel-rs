@@ -971,8 +971,7 @@ impl CowLayer {
         let budget = budget - data.block_count();
         let mut mtime = now_sec();
         edit(&mut data, &mut mode, &mut mtime, budget)?;
-        g.entries
-            .insert(key, CowEntry::File { data, mode, mtime });
+        g.entries.insert(key, CowEntry::File { data, mode, mtime });
         Ok(())
     }
 

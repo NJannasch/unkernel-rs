@@ -2181,11 +2181,11 @@ mod tests {
                         upstream.read_tls(&mut c).unwrap();
                         upstream.process_new_packets().unwrap();
                         drain_tls_reader(
-                    upstream.reader(),
-                    &mut received_upstream,
-                    MAX_MITM_PENDING_BYTES,
-                )
-                .unwrap();
+                            upstream.reader(),
+                            &mut received_upstream,
+                            MAX_MITM_PENDING_BYTES,
+                        )
+                        .unwrap();
                     }
                 }
                 if !step.to_guest.is_empty() {
