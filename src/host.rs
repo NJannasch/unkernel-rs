@@ -1061,7 +1061,7 @@ impl GlobalVal {
 
 #[derive(Clone, Debug, Default)]
 struct CpuGlobals {
-    values: Vec<GlobalVal>,
+    values: Vec<Option<GlobalVal>>,
 }
 
 #[derive(Clone)]
@@ -1077,7 +1077,16 @@ impl GlobalHandles {
             .collect();
         let mut globals = Vec::new();
         for g in exported {
-            if matches!(g.ty(&*store).mutability(), wasmtime::Mutability::Var) {
+            let ty = g.ty(&*store);
+            if matches!(ty.mutability(), wasmtime::Mutability::Var)
+                && matches!(
+                    ty.content(),
+                    wasmtime::ValType::I32
+                        | wasmtime::ValType::I64
+                        | wasmtime::ValType::F32
+                        | wasmtime::ValType::F64
+                )
+            {
                 globals.push(g);
             }
         }
@@ -1091,20 +1100,24 @@ impl GlobalHandles {
         let values = self
             .globals
             .iter()
-            .filter_map(|g| GlobalVal::from_wasm(g.get(&mut *caller)))
+            .map(|g| GlobalVal::from_wasm(g.get(&mut *caller)))
             .collect();
         CpuGlobals { values }
     }
 
     fn restore_caller(&self, caller: &mut Caller<'_, TaskStore>, g: CpuGlobals) {
         for (handle, val) in self.globals.iter().zip(g.values) {
-            let _ = handle.set(&mut *caller, val.to_wasm());
+            if let Some(val) = val {
+                let _ = handle.set(&mut *caller, val.to_wasm());
+            }
         }
     }
 
     fn restore_store(&self, store: &mut Store<TaskStore>, g: CpuGlobals) {
         for (handle, val) in self.globals.iter().zip(g.values) {
-            let _ = handle.set(&mut *store, val.to_wasm());
+            if let Some(val) = val {
+                let _ = handle.set(&mut *store, val.to_wasm());
+            }
         }
     }
 }
@@ -1334,10 +1347,29 @@ impl VmState {
         if addr.saturating_add(src.len()) > data.len() {
             return;
         }
-        for (i, &b) in src.iter().enumerate() {
+        let mut off = 0usize;
+        let len = src.len();
+        // Head bytes until 4-byte alignment.
+        while off < len && !(data[addr + off].get() as usize).is_multiple_of(4) {
             unsafe {
-                AtomicU8::from_ptr(data[addr + i].get()).store(b, Ordering::Relaxed);
+                AtomicU8::from_ptr(data[addr + off].get()).store(src[off], Ordering::Relaxed);
             }
+            off += 1;
+        }
+        // Aligned 32-bit atomic bulk stores match 32-bit atomic guest words.
+        while len - off >= 4 {
+            let word = u32::from_ne_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]]);
+            unsafe {
+                AtomicU32::from_ptr(data[addr + off].get().cast()).store(word, Ordering::Relaxed);
+            }
+            off += 4;
+        }
+        // Tail bytes.
+        while off < len {
+            unsafe {
+                AtomicU8::from_ptr(data[addr + off].get()).store(src[off], Ordering::Relaxed);
+            }
+            off += 1;
         }
     }
 
@@ -1647,7 +1679,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
             let Some(cpu) = vm.cpus.get(cpu_id) else {
                 return Ok(-ENODEV);
             };
-            if data.cpu_id != 0 || cpu_id == 0 || cpu.started.swap(true, Ordering::SeqCst) {
+            if data.cpu_id != 0 || cpu_id == 0 {
                 return Ok(-ENODEV);
             }
             // A fresh instance runs the Wasm data-segment initializer. CPU 0
@@ -1658,7 +1690,10 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
             {
                 bail!("cannot start vCPU {id}: shared kernel data is not initialized");
             }
-            vm.spawn_worker(format!("unkernel-cpu-{id}"), 2 << 20, move |vm| {
+            if cpu.started.swap(true, Ordering::SeqCst) {
+                return Ok(-ENODEV);
+            }
+            if let Err(err) = vm.spawn_worker(format!("unkernel-cpu-{id}"), 2 << 20, move |vm| {
                 let (mut store, instance, _) = instantiate_for_task(vm, cpu_id)?;
                 let entry = if vm.ram_restore {
                     "kw_secondary_resume"
@@ -1668,7 +1703,10 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                 instance
                     .get_typed_func::<i64, ()>(&mut store, entry)?
                     .call(&mut store, idle)
-            })?;
+            }) {
+                cpu.started.store(false, Ordering::SeqCst);
+                return Err(err);
+            }
             Ok(0)
         },
     )?;

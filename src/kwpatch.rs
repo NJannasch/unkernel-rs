@@ -368,9 +368,9 @@ where
                 let v = read_sleb_i128(w, &mut p)?;
                 imm(ImmKind::Const64, v, s, p);
             }
-            67 => p += 4,
-            68 => p += 8,
-            208 => p += 1,
+            67 => p = end_at(p, 4, end)?,
+            68 => p = end_at(p, 8, end)?,
+            208 => p = end_at(p, 1, end)?,
             252 => {
                 let sub = read_uleb_u64(w, &mut p)?;
                 if sub <= 7 {
@@ -386,7 +386,7 @@ where
             }
             254 => {
                 if read_uleb_u64(w, &mut p)? == 3 {
-                    p += 1;
+                    p = end_at(p, 1, end)?;
                 } else {
                     if (read_uleb_u64(w, &mut p)? & 64) != 0 {
                         let _ = read_uleb_u64(w, &mut p)?;

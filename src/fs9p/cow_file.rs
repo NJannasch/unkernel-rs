@@ -11,7 +11,9 @@ use std::sync::Arc;
 
 pub(super) const WORKSPACE_DATA_LIMIT: usize = 128 << 20;
 const BLOCK_SIZE: usize = 4096;
-const MAX_FILE_LEN: u64 = i64::MAX as u64;
+// Cap logical sparse file length at 1 GiB so a guest cannot stage multi-exabyte
+// holes that commit() would later materialize via host set_len().
+const MAX_FILE_LEN: u64 = 1 << 30;
 pub(super) const WORKSPACE_BLOCK_LIMIT: usize = WORKSPACE_DATA_LIMIT / BLOCK_SIZE;
 
 type Blocks = BTreeMap<u64, Arc<[u8; BLOCK_SIZE]>>;

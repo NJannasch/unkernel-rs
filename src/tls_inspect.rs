@@ -1514,8 +1514,15 @@ impl MitmCa {
             .push(DnType::CommonName, host_or_ip);
         if let Ok(ip) = host_or_ip.parse::<IpAddr>() {
             params.subject_alt_names.push(SanType::IpAddress(ip));
-        } else if let Ok(dns) = host_or_ip.try_into() {
+        } else if !host_or_ip.is_empty()
+            && !host_or_ip.contains('*')
+            && let Ok(dns) = host_or_ip.try_into()
+        {
             params.subject_alt_names.push(SanType::DnsName(dns));
+        } else {
+            return Err(format_err!(
+                "invalid MITM leaf certificate host or IP: {host_or_ip:?}"
+            ));
         }
         let leaf_cert = params
             .signed_by(&leaf_key, &self.ca_cert, &self.ca_key)
@@ -1547,8 +1554,7 @@ impl MitmCa {
         let server = ServerConnection::new(srv_cfg)
             .map_err(|e| format_err!("rustls ServerConnection: {e}"))?;
         let server_name = ServerName::try_from(sni_or_ip.to_string())
-            .or_else(|_| ServerName::try_from("localhost".to_string()))
-            .map_err(|e| format_err!("rustls ServerName: {e}"))?;
+            .map_err(|e| format_err!("invalid MITM upstream ServerName {sni_or_ip:?}: {e}"))?;
         let client = ClientConnection::new(self.upstream_client_config.clone(), server_name)
             .map_err(|e| format_err!("rustls ClientConnection: {e}"))?;
         Ok(MitmSession {
@@ -1572,16 +1578,24 @@ pub struct MitmStep {
 const MAX_MITM_PENDING_BYTES: usize = 8 * 1024 * 1024;
 const MITM_WRITE_CHUNK: usize = 16 * 1024;
 
-fn drain_tls_reader<R: Read>(mut reader: R, out: &mut Vec<u8>) {
+fn drain_tls_reader<R: Read>(mut reader: R, out: &mut Vec<u8>, max_bytes: usize) -> Result<()> {
     let mut tmp = [0u8; 8192];
     loop {
         match reader.read(&mut tmp) {
             Ok(0) => break,
-            Ok(n) => out.extend_from_slice(&tmp[..n]),
+            Ok(n) => {
+                if out.len().saturating_add(n) > max_bytes {
+                    return Err(format_err!(
+                        "mitm decrypted buffer limit exceeded ({max_bytes} bytes)"
+                    ));
+                }
+                out.extend_from_slice(&tmp[..n]);
+            }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
             Err(_) => break,
         }
     }
+    Ok(())
 }
 
 /// Sans-I/O transparent TLS MITM bridge (`guest <-> ServerConnection <-> ClientConnection <-> upstream`).
@@ -1670,6 +1684,7 @@ impl MitmSession {
     /// Decrypt guest TLS records and produce any server-side TLS handshake/response bytes
     /// without yet forwarding the decrypted application payload upstream.
     pub fn receive_guest_tx(&mut self, data: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+        let max_plain = MAX_MITM_PENDING_BYTES.saturating_sub(self.pending_to_upstream.len());
         let mut decrypted = Vec::new();
         let mut cursor = Cursor::new(data);
         while (cursor.position() as usize) < data.len() {
@@ -1680,7 +1695,7 @@ impl MitmSession {
             self.server
                 .process_new_packets()
                 .map_err(|e| format_err!("mitm server process: {e}"))?;
-            drain_tls_reader(self.server.reader(), &mut decrypted);
+            drain_tls_reader(self.server.reader(), &mut decrypted, max_plain)?;
             if n == 0 {
                 break;
             }
@@ -1720,6 +1735,7 @@ impl MitmSession {
 
     /// Feed encrypted bytes arriving from the remote upstream server.
     pub fn on_upstream_rx(&mut self, data: &[u8]) -> Result<MitmStep> {
+        let max_plain = MAX_MITM_PENDING_BYTES.saturating_sub(self.pending_to_guest.len());
         let mut decrypted = Vec::new();
         let mut cursor = Cursor::new(data);
         while (cursor.position() as usize) < data.len() {
@@ -1730,7 +1746,7 @@ impl MitmSession {
             self.client
                 .process_new_packets()
                 .map_err(|e| format_err!("mitm client process: {e}"))?;
-            drain_tls_reader(self.client.reader(), &mut decrypted);
+            drain_tls_reader(self.client.reader(), &mut decrypted, max_plain)?;
             if n == 0 {
                 break;
             }
@@ -2144,7 +2160,12 @@ mod tests {
             while (c.position() as usize) < delayed_to_upstream.len() {
                 upstream.read_tls(&mut c).unwrap();
                 upstream.process_new_packets().unwrap();
-                drain_tls_reader(upstream.reader(), &mut received_upstream);
+                drain_tls_reader(
+                    upstream.reader(),
+                    &mut received_upstream,
+                    MAX_MITM_PENDING_BYTES,
+                )
+                .unwrap();
             }
         }
         for _ in 0..16 {
@@ -2159,7 +2180,12 @@ mod tests {
                     while (c.position() as usize) < step.to_upstream.len() {
                         upstream.read_tls(&mut c).unwrap();
                         upstream.process_new_packets().unwrap();
-                        drain_tls_reader(upstream.reader(), &mut received_upstream);
+                        drain_tls_reader(
+                    upstream.reader(),
+                    &mut received_upstream,
+                    MAX_MITM_PENDING_BYTES,
+                )
+                .unwrap();
                     }
                 }
                 if !step.to_guest.is_empty() {
@@ -2248,5 +2274,13 @@ mod tests {
         let rx_plain = insp.observe_rx(&rx_rec);
         assert_eq!(rx_plain.len(), 1);
         assert_eq!(rx_plain[0], b"GO_CHACHA20_RX_OK");
+    }
+
+    #[test]
+    fn mitm_start_session_rejects_invalid_sni_without_localhost_fallback() {
+        let ca = MitmCa::generate(false).expect("generate MITM CA");
+        assert!(ca.start_session("").is_err());
+        assert!(ca.start_session("bad host/path").is_err());
+        assert!(ca.start_session("*.example.com").is_err());
     }
 }

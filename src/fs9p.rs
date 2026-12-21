@@ -105,8 +105,13 @@ const EFBIG: u32 = 27;
 const ENOSPC: u32 = 28;
 const EROFS: u32 = 30;
 const ENOTEMPTY: u32 = 39;
+const ELOOP: u32 = 40;
 const EPROTO: u32 = 71;
 const EOPNOTSUPP: u32 = 95;
+
+const MAX_RENAME_DEPTH: usize = 128;
+const MAX_DIRECT_FILE_LEN: u64 = 4 << 30;
+const MAX_CACHED_DIR_FIDS: usize = 8;
 
 /// Structured summary of mutations staged inside a copy-on-write (`:cow`) 9P workspace.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -893,6 +898,84 @@ impl CowLayer {
         Ok(())
     }
 
+    fn edit_file_locked(
+        cow: &Mutex<Self>,
+        host_root: &Arc<Dir>,
+        rel: &Path,
+        retain: Option<u64>,
+        edit: impl FnOnce(&mut CowFile, &mut u32, &mut u64, usize) -> std::result::Result<(), u32>,
+    ) -> std::result::Result<(), u32> {
+        let key = norm_rel_key(rel);
+        let preloaded = {
+            let g = cow.lock().unwrap();
+            if g.entries.contains_key(&key) {
+                None
+            } else if g.is_host_hidden(&key) {
+                return Err(ENOENT);
+            } else {
+                Some((
+                    WORKSPACE_BLOCK_LIMIT - g.block_count(),
+                    g.image_metadata.clone(),
+                ))
+            }
+        };
+
+        // Perform backing-file disk I/O outside the CoW mutex so concurrent 9P ops don't stall.
+        let copy_up = if let Some((budget, image_metadata)) = preloaded {
+            let (file, meta) = open_backing_file(&export_entry(host_root, rel)?)?;
+            let mode = if let Some(image) = image_metadata.as_ref()
+                && let Some(mode) = image.mode(rel).map_err(io_to_errno)?
+            {
+                mode
+            } else {
+                meta_perm(&meta)
+            };
+            if mode == LINK_MODE {
+                return Err(EACCES);
+            }
+            let len = retain.unwrap_or(meta.len()).min(meta.len());
+            let data = CowFile::from_backing(&file, len, budget)?;
+            Some((data, mode))
+        } else {
+            None
+        };
+
+        let mut g = cow.lock().unwrap();
+        g.reserve_entry(&key)?;
+        g.ensure_dir_ancestors(host_root, &key)?;
+        let budget = WORKSPACE_BLOCK_LIMIT - g.block_count();
+        if let Some(entry) = g.entries.get_mut(&key) {
+            return match entry {
+                CowEntry::File { data, mode, mtime } => edit(data, mode, mtime, budget),
+                CowEntry::Dir { .. } => Err(EISDIR),
+                CowEntry::Symlink { .. } => Err(EACCES),
+                CowEntry::Whiteout => Err(ENOENT),
+            };
+        }
+        if g.is_host_hidden(&key) {
+            return Err(ENOENT);
+        }
+        let (mut data, mut mode) = match copy_up {
+            Some((data, mode)) if data.block_count() <= budget => (data, mode),
+            Some(_) => return Err(ENOSPC),
+            None => {
+                let (file, meta) = open_backing_file(&export_entry(host_root, rel)?)?;
+                let mode = g.backing_mode(rel, &meta)?;
+                if mode == LINK_MODE {
+                    return Err(EACCES);
+                }
+                let len = retain.unwrap_or(meta.len()).min(meta.len());
+                (CowFile::from_backing(&file, len, budget)?, mode)
+            }
+        };
+        let budget = budget - data.block_count();
+        let mut mtime = now_sec();
+        edit(&mut data, &mut mode, &mut mtime, budget)?;
+        g.entries
+            .insert(key, CowEntry::File { data, mode, mtime });
+        Ok(())
+    }
+
     fn stage_rename(
         &self,
         host_root: &Arc<Dir>,
@@ -900,7 +983,11 @@ impl CowLayer {
         dst_rel: &Path,
         staged: &mut CowLayer,
         budget: &mut usize,
+        depth: usize,
     ) -> std::result::Result<(), u32> {
+        if depth >= MAX_RENAME_DEPTH {
+            return Err(ELOOP);
+        }
         let src_key = norm_rel_key(src_rel);
         let dst_key = norm_rel_key(dst_rel);
         staged.reserve_entry(&dst_key)?;
@@ -918,7 +1005,7 @@ impl CowLayer {
             for child in children {
                 let c_src = src_rel.join(&child.name);
                 let c_dst = dst_rel.join(&child.name);
-                self.stage_rename(host_root, &c_src, &c_dst, staged, budget)?;
+                self.stage_rename(host_root, &c_src, &c_dst, staged, budget, depth + 1)?;
             }
         } else if st.is_file {
             let data = if let Some(CowEntry::File { data, .. }) = self.entries.get(&src_key) {
@@ -983,7 +1070,7 @@ impl CowLayer {
             .sum();
         let mut budget = WORKSPACE_BLOCK_LIMIT - kept;
         let mut staged = CowLayer::default();
-        self.stage_rename(host_root, from_rel, to_rel, &mut staged, &mut budget)?;
+        self.stage_rename(host_root, from_rel, to_rel, &mut staged, &mut budget, 0)?;
         let keep = |key: &&String| {
             *key != &from_key
                 && *key != &to_key
@@ -2410,8 +2497,8 @@ impl P9ConnSession {
                             self.gate_fs_write(&exp, "open_write", &rel_path, None)?;
                         }
                         let st2 = if write || truncate {
-                            let mut g = cow.lock().unwrap();
-                            g.edit_file(
+                            CowLayer::edit_file_locked(
+                                cow,
                                 &exp.root,
                                 &rel_path,
                                 truncate.then_some(0),
@@ -2423,7 +2510,7 @@ impl P9ConnSession {
                                     Ok(())
                                 },
                             )?;
-                            g.stat_entry(&exp.root, &rel_path)?
+                            cow.lock().unwrap().stat_entry(&exp.root, &rel_path)?
                         } else {
                             st
                         };
@@ -2995,30 +3082,44 @@ impl P9ConnSession {
                     self.gate_fs_write(&exp, op, &rel_path, None)?;
                 }
                 if let Some(cow) = &exp.cow {
-                    let mut g = cow.lock().unwrap();
-                    let new_size = ((valid & 8) != 0).then_some(size);
-                    let mode_mask = if g.image_metadata.is_some() {
-                        0o7777
-                    } else {
-                        HOST_MODE_MASK
+                    let (new_size, new_mode, stat) = {
+                        let g = cow.lock().unwrap();
+                        let new_size = ((valid & 8) != 0).then_some(size);
+                        let mode_mask = if g.image_metadata.is_some() {
+                            0o7777
+                        } else {
+                            HOST_MODE_MASK
+                        };
+                        let new_mode = ((valid & 1) != 0).then_some(mode & mode_mask);
+                        let stat = if new_size.is_some() || new_mode.is_some() {
+                            Some(g.stat_entry(&exp.root, &rel_path)?)
+                        } else {
+                            None
+                        };
+                        (new_size, new_mode, stat)
                     };
-                    let new_mode = ((valid & 1) != 0).then_some(mode & mode_mask);
-                    if new_size.is_some() || new_mode.is_some() {
-                        let stat = g.stat_entry(&exp.root, &rel_path)?;
+                    if let Some(stat) = stat {
                         if new_size.is_some() || stat.is_file {
-                            g.edit_file(&exp.root, &rel_path, new_size, |data, mode, mtime, _| {
-                                if let Some(size) = new_size {
-                                    data.truncate(size)?;
-                                }
-                                if let Some(new_mode) = new_mode {
-                                    *mode = new_mode;
-                                }
-                                *mtime = now_sec();
-                                Ok(())
-                            })?;
+                            CowLayer::edit_file_locked(
+                                cow,
+                                &exp.root,
+                                &rel_path,
+                                new_size,
+                                |data, mode, mtime, _| {
+                                    if let Some(size) = new_size {
+                                        data.truncate(size)?;
+                                    }
+                                    if let Some(new_mode) = new_mode {
+                                        *mode = new_mode;
+                                    }
+                                    *mtime = now_sec();
+                                    Ok(())
+                                },
+                            )?;
                         } else if stat.is_dir
                             && let Some(mode) = new_mode
                         {
+                            let mut g = cow.lock().unwrap();
                             let key = norm_rel_key(&rel_path);
                             g.reserve_entry(&key)?;
                             g.ensure_dir_ancestors(&exp.root, &key)?;
@@ -3038,6 +3139,9 @@ impl P9ConnSession {
                         set_unix_mode(&host_path, mode & HOST_MODE_MASK)?;
                     }
                     if (valid & 8) != 0 {
+                        if size > MAX_DIRECT_FILE_LEN {
+                            return Err(EFBIG);
+                        }
                         if let Some(file) = &f.file {
                             file.set_len(size).map_err(io_to_errno)?;
                         } else {
@@ -3063,9 +3167,16 @@ impl P9ConnSession {
                 let fid = r.u32()?;
                 let offset = r.u64()? as usize;
                 let count = r.u32()? as usize;
-                for (other, state) in &mut self.fids {
-                    if *other != fid {
-                        state.dir_entries = None;
+                let cached_other_dirs = self
+                    .fids
+                    .iter()
+                    .filter(|(other, state)| **other != fid && state.dir_entries.is_some())
+                    .count();
+                if cached_other_dirs >= MAX_CACHED_DIR_FIDS {
+                    for (other, state) in &mut self.fids {
+                        if *other != fid {
+                            state.dir_entries = None;
+                        }
                     }
                 }
                 let f = self.fids.get_mut(&fid).ok_or(EBADF)?;
@@ -3241,7 +3352,8 @@ impl P9ConnSession {
                     if f.invalidated || !f.can_write || !f.cow_open {
                         return Err(EBADF);
                     }
-                    cow.lock().unwrap().edit_file(
+                    CowLayer::edit_file_locked(
+                        cow,
                         &exp.root,
                         &rel_path,
                         None,
@@ -3255,6 +3367,12 @@ impl P9ConnSession {
                     let mut w = Writer::new(16);
                     w.u32(data.len() as u32);
                     return Ok(w);
+                }
+                if offset
+                    .checked_add(data.len() as u64)
+                    .is_none_or(|end| end > MAX_DIRECT_FILE_LEN)
+                {
+                    return Err(EFBIG);
                 }
                 let f = self.fids.get(&fid).ok_or(EBADF)?;
                 let Some(file) = &f.file else {

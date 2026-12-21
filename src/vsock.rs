@@ -645,9 +645,13 @@ impl VsockStream {
                 let remaining = remaining_time(deadline, "vsock read timed out")?;
                 if !c.rx_buf.is_empty() {
                     let take = buf.len().min(c.rx_buf.len());
-                    for dst in buf.iter_mut().take(take) {
-                        *dst = c.rx_buf.pop_front().unwrap();
+                    let (front, back) = c.rx_buf.as_slices();
+                    let n1 = take.min(front.len());
+                    buf[..n1].copy_from_slice(&front[..n1]);
+                    if take > n1 {
+                        buf[n1..take].copy_from_slice(&back[..take - n1]);
                     }
+                    c.rx_buf.drain(..take);
                     c.fwd_cnt = c.fwd_cnt.wrapping_add(take as u32);
                     let in_flight = c.rx_cnt.wrapping_sub(c.sent_fwd);
                     let need_update = c.state == ConnState::Established

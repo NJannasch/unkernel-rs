@@ -43,13 +43,37 @@ const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(60);
 const HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
+fn is_loopback_host(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
+}
+
 fn http_agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout_connect(HTTP_CONNECT_TIMEOUT)
         .timeout_read(HTTP_READ_TIMEOUT)
         .timeout_write(HTTP_WRITE_TIMEOUT)
+        .https_only(true)
         .user_agent("unkernel-rs/0.11")
         .build()
+}
+
+fn http_agent_for_url(raw: &str) -> Result<ureq::Agent> {
+    let parsed = url::Url::parse(raw).with_context(|| format!("invalid URL {raw:?}"))?;
+    match parsed.scheme() {
+        "https" => Ok(http_agent()),
+        "http" if is_loopback_host(&parsed) => Ok(ureq::AgentBuilder::new()
+            .timeout_connect(HTTP_CONNECT_TIMEOUT)
+            .timeout_read(HTTP_READ_TIMEOUT)
+            .timeout_write(HTTP_WRITE_TIMEOUT)
+            .user_agent("unkernel-rs/0.11")
+            .build()),
+        scheme => bail!("refusing non-HTTPS remote URL scheme {scheme:?} ({raw})"),
+    }
 }
 
 fn parse_artifact_base_url(raw: &str) -> Result<Option<String>> {
@@ -60,9 +84,13 @@ fn parse_artifact_base_url(raw: &str) -> Result<Option<String>> {
     let parsed = url::Url::parse(trimmed)
         .with_context(|| format!("invalid UNKERNEL_RS_ARTIFACT_BASE_URL {trimmed:?}"))?;
     match parsed.scheme() {
-        "http" | "https" => Ok(Some(trimmed.trim_end_matches('/').to_string())),
+        "https" => Ok(Some(trimmed.trim_end_matches('/').to_string())),
+        "http" if is_loopback_host(&parsed) => Ok(Some(trimmed.trim_end_matches('/').to_string())),
+        "http" => {
+            bail!("UNKERNEL_RS_ARTIFACT_BASE_URL only permits http:// for loopback mirrors")
+        }
         scheme => {
-            bail!("UNKERNEL_RS_ARTIFACT_BASE_URL must use http or https scheme (got {scheme:?})")
+            bail!("UNKERNEL_RS_ARTIFACT_BASE_URL must use https (or loopback http), got {scheme:?}")
         }
     }
 }
@@ -329,8 +357,8 @@ fn download_to_file(
     fs::create_dir_all(parent).with_context(|| format!("mkdir {}", parent.display()))?;
     let mut last_err = None;
 
-    let agent = http_agent();
     for url in urls {
+        let agent = http_agent_for_url(url)?;
         match agent.get(url).call() {
             Ok(resp) => {
                 let mut reader = resp.into_reader();
@@ -578,7 +606,7 @@ fn cached_distro_matches(path: &Path, entry: &DistroEntry) -> bool {
 
 fn fetch_distro_entry(base: &str, name: &str) -> Result<DistroEntry> {
     let index_url = format!("{base}distros.json");
-    let index_text = http_agent()
+    let index_text = http_agent_for_url(&index_url)?
         .get(&index_url)
         .call()
         .with_context(|| format!("GET {index_url}"))?
@@ -938,6 +966,7 @@ mod tests {
             parse_artifact_base_url("http://127.0.0.1:8080/mirror")?,
             Some("http://127.0.0.1:8080/mirror".to_string())
         );
+        assert!(parse_artifact_base_url("http://mirror.internal/unkernel").is_err());
         assert!(parse_artifact_base_url("file:///etc/passwd").is_err());
         assert!(parse_artifact_base_url("not-a-url").is_err());
 

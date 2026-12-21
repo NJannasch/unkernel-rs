@@ -74,9 +74,49 @@ fn clamp_timeout_ms(ms: u64) -> u64 {
 struct SnapshotStore {
     path: PathBuf,
     dir: Dir,
+    hmac_key: ring::hmac::Key,
 }
 
 impl SnapshotStore {
+    fn load_or_create_hmac_key(dir: &Dir) -> Result<ring::hmac::Key> {
+        use ring::rand::{SecureRandom, SystemRandom};
+        use std::io::{Read, Write};
+
+        const KEY_FILE: &str = ".snapshot-hmac-key";
+        let mut read_opts = OpenOptions::new();
+        read_opts.read(true);
+        #[cfg(unix)]
+        cap_tempfile::cap_std::fs::OpenOptionsExt::custom_flags(
+            &mut read_opts,
+            libc::O_NONBLOCK | libc::O_NOFOLLOW,
+        );
+        if let Ok(mut f) = dir.open_with(KEY_FILE, &read_opts) {
+            let mut key_bytes = [0u8; 32];
+            if f.read_exact(&mut key_bytes).is_ok() {
+                return Ok(ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key_bytes));
+            }
+        }
+
+        let mut key_bytes = [0u8; 32];
+        SystemRandom::new()
+            .fill(&mut key_bytes)
+            .map_err(|_| format_err!("failed to generate snapshot HMAC key"))?;
+        let stage = cap_tempfile::tempdir_in(dir)?;
+        let mut write_opts = OpenOptions::new();
+        write_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        cap_tempfile::cap_std::fs::OpenOptionsExt::mode(&mut write_opts, 0o600);
+        let mut f = stage.open_with("key", &write_opts)?;
+        f.write_all(&key_bytes)?;
+        drop(f);
+        if stage.hard_link("key", dir, KEY_FILE).is_err() {
+            // Another process raced us; load the winning key.
+            let mut f = dir.open_with(KEY_FILE, &read_opts)?;
+            f.read_exact(&mut key_bytes)?;
+        }
+        Ok(ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key_bytes))
+    }
+
     fn open(path: &Path) -> Result<Self> {
         let mut builder = std::fs::DirBuilder::new();
         builder.recursive(true);
@@ -85,7 +125,36 @@ impl SnapshotStore {
         builder.create(path)?;
         let path = path.canonicalize()?;
         let dir = Dir::open_ambient_dir(&path, cap_tempfile::ambient_authority())?;
-        Ok(Self { path, dir })
+        let hmac_key = Self::load_or_create_hmac_key(&dir)?;
+        Ok(Self {
+            path,
+            dir,
+            hmac_key,
+        })
+    }
+
+    fn tag_filename(name: &str) -> String {
+        format!("{name}.hmac")
+    }
+
+    fn compute_file_mac(&self, name: &str, file: &mut std::fs::File) -> Result<ring::hmac::Tag> {
+        use std::io::{Read, Seek, SeekFrom};
+
+        file.seek(SeekFrom::Start(0))?;
+        let mut ctx = ring::hmac::Context::with_key(&self.hmac_key);
+        ctx.update(b"unkernel-rs-mcp-snapshot-v1\0");
+        ctx.update(name.as_bytes());
+        ctx.update(b"\0");
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            ctx.update(&buf[..n]);
+        }
+        file.seek(SeekFrom::Start(0))?;
+        Ok(ctx.sign())
     }
 
     fn filename(name: &str) -> Result<&str> {
@@ -111,19 +180,38 @@ impl SnapshotStore {
         let name = Self::filename(name)?;
         let stage = cap_tempfile::tempdir_in(&self.dir)?;
         let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
+        options.read(true).write(true).create_new(true);
         #[cfg(unix)]
         cap_tempfile::cap_std::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let mut file = stage.open_with("archive", &options)?;
         snap.write_archive(&mut file)?;
         let bytes = file.metadata()?.len();
-        drop(file);
-        // A hard link publishes a complete archive and fails atomically on collision.
+        let mut std_file = file.into_std();
+        let tag = self.compute_file_mac(name, &mut std_file)?;
+        drop(std_file);
+
+        let mut tag_opts = OpenOptions::new();
+        tag_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        cap_tempfile::cap_std::fs::OpenOptionsExt::mode(&mut tag_opts, 0o600);
+        {
+            use std::io::Write;
+            let mut tag_file = stage.open_with("tag", &tag_opts)?;
+            tag_file.write_all(tag.as_ref())?;
+        }
+        let tag_name = Self::tag_filename(name);
+        // Publish archive first (atomic collision check), then its HMAC sidecar.
         stage.hard_link("archive", &self.dir, name)?;
+        if let Err(err) = stage.hard_link("tag", &self.dir, &tag_name) {
+            let _ = self.dir.remove_file(name);
+            return Err(err.into());
+        }
         Ok(bytes)
     }
 
     fn load(&self, name: &str) -> Result<VmSnapshot> {
+        use std::io::Read;
+
         let name = Self::filename(name)?;
         if !self.dir.symlink_metadata(name)?.is_file() {
             bail!("expected a regular snapshot file");
@@ -139,7 +227,33 @@ impl SnapshotStore {
         if !file.metadata()?.is_file() {
             bail!("expected a regular snapshot file");
         }
-        VmSnapshot::read_archive(file.into_std())
+
+        let tag_name = Self::tag_filename(name);
+        if !self
+            .dir
+            .symlink_metadata(&tag_name)
+            .map_err(|_| format_err!("missing integrity tag for snapshot {name:?}"))?
+            .is_file()
+        {
+            bail!("expected a regular snapshot integrity tag file");
+        }
+        let mut tag_file = self.dir.open_with(&tag_name, &options)?;
+        let mut expected_tag = Vec::with_capacity(32);
+        tag_file.read_to_end(&mut expected_tag)?;
+
+        let mut std_file = file.into_std();
+        let actual_tag = self.compute_file_mac(name, &mut std_file)?;
+        let actual = actual_tag.as_ref();
+        let mac_ok = expected_tag.len() == actual.len()
+            && expected_tag
+                .iter()
+                .zip(actual.iter())
+                .fold(0u8, |acc, (&a, &b)| acc | (a ^ b))
+                == 0;
+        if !mac_ok {
+            bail!("snapshot integrity check failed for {name:?}");
+        }
+        VmSnapshot::read_archive(std_file)
     }
 }
 
@@ -786,6 +900,29 @@ mod tests {
             read_bounded_line(&mut reader, 16).unwrap(),
             BoundedLine::Eof
         ));
+    }
+
+    #[test]
+    fn snapshot_load_rejects_missing_or_tampered_integrity_tag() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = SnapshotStore::open(&temp.path().join("snapshots"))?;
+        std::fs::write(store.path.join("tampered.uksnap"), b"UKSP1fake")?;
+        assert!(
+            store
+                .load("tampered.uksnap")
+                .unwrap_err()
+                .to_string()
+                .contains("missing integrity tag")
+        );
+        std::fs::write(store.path.join("tampered.uksnap.hmac"), [0u8; 32])?;
+        assert!(
+            store
+                .load("tampered.uksnap")
+                .unwrap_err()
+                .to_string()
+                .contains("integrity check failed")
+        );
+        Ok(())
     }
 
     #[test]

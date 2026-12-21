@@ -385,6 +385,9 @@ fn validate_jit_wasm(wasm_bytes: &[u8]) -> Result<()> {
             Payload::TableSection(_) => {
                 return Err(format_err!("JIT module must not define local tables"));
             }
+            Payload::ElementSection(_) => {
+                return Err(format_err!("JIT module must not define element segments"));
+            }
             Payload::StartSection { .. } => {
                 return Err(format_err!("JIT module must not define a start section"));
             }
@@ -414,6 +417,12 @@ fn validate_jit_wasm(wasm_bytes: &[u8]) -> Result<()> {
                         }
                         Operator::TableGrow { .. } => {
                             return Err(format_err!("JIT module forbids table.grow"));
+                        }
+                        Operator::TableSet { .. }
+                        | Operator::TableCopy { .. }
+                        | Operator::TableInit { .. }
+                        | Operator::TableFill { .. } => {
+                            return Err(format_err!("JIT module forbids table mutation ops"));
                         }
                         Operator::MemoryAtomicWait32 { .. } => {
                             return Err(format_err!("JIT module forbids memory.atomic.wait32"));

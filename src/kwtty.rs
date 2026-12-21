@@ -388,7 +388,10 @@ pub fn exec_subprocess(vsock: &Arc<VsockHost>, opts: &ExecOptions) -> Result<Exe
                 let _ = tx_stream.write_all_deadline(&eof, Some(deadline));
             }
         })
-        .ok();
+        .map_err(|e| {
+            stream.reset();
+            format_err!("kwtty: failed to spawn stdin thread: {e}")
+        })?;
 
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
@@ -468,9 +471,7 @@ pub fn exec_subprocess(vsock: &Arc<VsockHost>, opts: &ExecOptions) -> Result<Exe
     if loop_err.is_none() {
         stream.close();
     }
-    if let Some(h) = tx_handle {
-        let _ = h.join();
-    }
+    let _ = tx_handle.join();
     if let Some(err) = loop_err {
         return Err(err);
     }
@@ -542,7 +543,10 @@ pub fn run_interactive_pty(
                 }
             }
         })
-        .ok();
+        .map_err(|e| {
+            stream.reset();
+            format_err!("kwtty: failed to spawn PTY stdin thread: {e}")
+        })?;
 
     let mut exit_code = 0i32;
     loop {
@@ -625,7 +629,10 @@ pub fn run_stdio_pipes(vsock: &Arc<VsockHost>, opts: &ExecOptions) -> Result<i32
                 let _ = tx_stream.write_all_deadline(&eof, None);
             }
         })
-        .ok();
+        .map_err(|e| {
+            stream.reset();
+            format_err!("kwtty: failed to spawn stdio stdin thread: {e}")
+        })?;
 
     let mut exit_code = 0i32;
     loop {
