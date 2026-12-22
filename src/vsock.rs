@@ -191,8 +191,10 @@ impl VsockHost {
     /// Called from `wasm_driver_vsock_init(guest_cid, rx_max)`.
     pub fn driver_init(&self, guest_cid: u32, rx_max: u32) -> i32 {
         let mut st = self.state.lock().unwrap();
+        if !st.probed && (guest_cid as u64) >= VSOCK_GUEST_CID {
+            st.guest_cid = guest_cid as u64;
+        }
         st.probed = true;
-        st.guest_cid = guest_cid as u64;
         if (rx_max as usize) > VSOCK_HEADER_SIZE {
             st.max_payload = ((rx_max as usize) - VSOCK_HEADER_SIZE).min(65536);
         }
@@ -234,7 +236,11 @@ impl VsockHost {
         let Some(h) = VsockHeader::decode(pkt) else {
             return 0;
         };
-        if h.dst_cid != VSOCK_HOST_CID || (h.len as usize) != pkt.len() - VSOCK_HEADER_SIZE {
+        let expected_cid = self.state.lock().unwrap().guest_cid;
+        if h.src_cid != expected_cid
+            || h.dst_cid != VSOCK_HOST_CID
+            || (h.len as usize) != pkt.len() - VSOCK_HEADER_SIZE
+        {
             return 0;
         }
         if h.pkt_type != TYPE_STREAM {
@@ -970,6 +976,54 @@ mod tests {
         assert!(host.state.lock().unwrap().conns.len() < MAX_TOTAL_CONNS);
         let _ = hold_tx.send(());
         let _ = hold_tx.send(());
+        host.shutdown();
+    }
+
+    #[test]
+    fn driver_send_rejects_spoofed_src_cid_and_locks_guest_cid() {
+        let host = VsockHost::new(Arc::new(|| {}));
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel::<()>();
+        host.listen_with_limit(564, 2, move |_stream| {
+            let _ = seen_tx.send(());
+        });
+
+        host.driver_init(VSOCK_GUEST_CID as u32, 65536);
+        // Re-registration attempt after initial probe must not alter guest_cid.
+        host.driver_init(99, 65536);
+        assert_eq!(
+            host.driver_params().map(|p| p.0),
+            Some(VSOCK_GUEST_CID as u32)
+        );
+
+        let make_req = |src_cid: u64, src_port: u32| {
+            VsockHeader {
+                src_cid,
+                dst_cid: VSOCK_HOST_CID,
+                src_port,
+                dst_port: 564,
+                len: 0,
+                pkt_type: TYPE_STREAM,
+                op: OP_REQUEST,
+                flags: 0,
+                buf_alloc: DEFAULT_BUF_ALLOC,
+                fwd_cnt: 0,
+            }
+            .encode(&[])
+        };
+
+        // Spoofed src_cid must be silently dropped with no response or RST.
+        host.driver_send(&make_req(99, 20_001));
+        assert!(host.driver_recv().is_none());
+        assert!(seen_rx.recv_timeout(Duration::from_millis(50)).is_err());
+
+        // Authentic guest CID is accepted normally.
+        host.driver_send(&make_req(VSOCK_GUEST_CID, 20_002));
+        let resp = host
+            .driver_recv()
+            .expect("expected OP_RESPONSE for valid src_cid");
+        assert_eq!(VsockHeader::decode(&resp).unwrap().op, OP_RESPONSE);
+        assert!(seen_rx.recv_timeout(Duration::from_secs(1)).is_ok());
+
         host.shutdown();
     }
 

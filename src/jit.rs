@@ -388,6 +388,14 @@ fn validate_jit_wasm(wasm_bytes: &[u8]) -> Result<()> {
             Payload::ElementSection(_) => {
                 return Err(format_err!("JIT module must not define element segments"));
             }
+            Payload::DataCountSection { .. } => {
+                return Err(format_err!(
+                    "JIT module must not define a data count section"
+                ));
+            }
+            Payload::DataSection(_) => {
+                return Err(format_err!("JIT module must not define data segments"));
+            }
             Payload::StartSection { .. } => {
                 return Err(format_err!("JIT module must not define a start section"));
             }
@@ -672,5 +680,32 @@ mod budget_tests {
 
         let oversized = vec![0u8; MAX_JIT_MODULE_BYTES + 1];
         assert!(validate_jit_wasm(&oversized).is_err());
+
+        // Data segment writing into shared memory must be rejected.
+        {
+            use wasm_encoder::{
+                CodeSection, ConstExpr, DataSection, ExportKind, ExportSection, Function,
+                FunctionSection, Module, TypeSection,
+            };
+            let mut m = Module::new();
+            let mut types = TypeSection::new();
+            types.ty().function([], []);
+            m.section(&types);
+            let mut funcs = FunctionSection::new();
+            funcs.function(0);
+            m.section(&funcs);
+            let mut exports = ExportSection::new();
+            exports.export("f", ExportKind::Func, 0);
+            m.section(&exports);
+            let mut code = CodeSection::new();
+            let mut f = Function::new(Vec::<(u32, wasm_encoder::ValType)>::new());
+            f.instruction(&Instruction::End);
+            code.function(&f);
+            m.section(&code);
+            let mut data = DataSection::new();
+            data.active(0, &ConstExpr::i32_const(0), [0xde, 0xad]);
+            m.section(&data);
+            assert!(validate_jit_wasm(&m.finish()).is_err());
+        }
     }
 }
