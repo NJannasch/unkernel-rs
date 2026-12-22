@@ -889,7 +889,9 @@ pub fn is_sensitive_path(path: &str) -> bool {
     if components.windows(2).any(|pair| {
         let a = pair[0].trim_end_matches([' ', '.']);
         let b = pair[1].trim_end_matches([' ', '.']);
-        (a == ".config" && b == "gh") || (a == ".docker" && b == "config.json")
+        (a == ".config" && b == "gh")
+            || (a == ".docker" && b == "config.json")
+            || (a == ".git" && matches!(b, "hooks" | "config" | "index"))
     }) {
         return true;
     }
@@ -1237,5 +1239,15 @@ mod tests {
             ))
         );
         assert_eq!(extract_http_request(b"\x16\x03\x01binary"), None);
+    }
+
+    #[test]
+    fn flags_git_hooks_and_config_as_sensitive() {
+        assert!(is_sensitive_path("/workspace/.git/hooks/pre-commit"));
+        assert!(is_sensitive_path("/workspace/.git/config"));
+        assert!(is_sensitive_path("/repo/.git/index"));
+        assert!(is_sensitive_path(".git/HOOKS/post-checkout"));
+        assert!(!is_sensitive_path("/workspace/src/main.rs"));
+        assert!(!is_sensitive_path("/workspace/.gitignore"));
     }
 }
