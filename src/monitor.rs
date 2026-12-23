@@ -54,6 +54,25 @@ pub struct ApprovalRequest {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum AuditEvent {
+    #[serde(rename = "secret.injected")]
+    SecretInjected {
+        ts_ms: u64,
+        name: String,
+        host: String,
+        port: u16,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        proc: Option<ProcInfo>,
+    },
+    #[serde(rename = "secret.blocked")]
+    SecretBlocked {
+        ts_ms: u64,
+        name: String,
+        host: String,
+        port: u16,
+        reason: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        proc: Option<ProcInfo>,
+    },
     #[serde(rename = "proc.exec")]
     ProcExec {
         ts_ms: u64,

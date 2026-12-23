@@ -39,7 +39,9 @@ pub use monitor::{
     Monitor, MonitorConfig, PauseController, is_sensitive_path, open_audit_file,
     terminal_approval_callback,
 };
-pub use net::{NetConfig, NetDevice, NetDeviceFactory, PortForward};
+pub use net::{
+    NetConfig, NetDevice, NetDeviceFactory, PortForward, SecretBinding, parse_secret_spec,
+};
 pub use sandbox::{SandboxPathGrant, SandboxStatus, peak_rss_mib};
 pub use switch::{MacTableEntry, SwitchAttachment, SwitchPort, SwitchPortStats, VirtualSwitch};
 pub use tls_inspect::{MitmCa, VmiTlsContext};

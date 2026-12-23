@@ -1733,8 +1733,9 @@ impl MitmSession {
         })
     }
 
-    /// Feed encrypted bytes arriving from the remote upstream server.
-    pub fn on_upstream_rx(&mut self, data: &[u8]) -> Result<MitmStep> {
+    /// Decrypt encrypted bytes arriving from the remote upstream server without yet encrypting
+    /// plaintext back to the guest, enabling host-side scrubbing before forwarding.
+    pub fn receive_upstream_rx(&mut self, data: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
         let max_plain = MAX_MITM_PENDING_BYTES.saturating_sub(self.pending_to_guest.len());
         let mut decrypted = Vec::new();
         let mut cursor = Cursor::new(data);
@@ -1751,17 +1752,26 @@ impl MitmSession {
                 break;
             }
         }
-
-        if self.pending_to_guest.len().saturating_add(decrypted.len()) > MAX_MITM_PENDING_BYTES {
-            return Err(format_err!("mitm guest pending buffer limit exceeded"));
-        }
-        self.pending_to_guest.extend(&decrypted);
-
         let mut to_upstream = Vec::new();
         self.flush_client_out(&mut to_upstream);
+        Ok((decrypted, to_upstream))
+    }
+
+    /// Encrypt plaintext bytes (e.g. post-scrubbing) for delivery to the guest VM.
+    pub fn queue_guest_rx(&mut self, plaintext: &[u8]) -> Result<Vec<u8>> {
+        if self.pending_to_guest.len().saturating_add(plaintext.len()) > MAX_MITM_PENDING_BYTES {
+            return Err(format_err!("mitm guest pending buffer limit exceeded"));
+        }
+        self.pending_to_guest.extend(plaintext);
         let mut to_guest = Vec::new();
         self.flush_server_out(&mut to_guest);
+        Ok(to_guest)
+    }
 
+    /// Feed encrypted bytes arriving from the remote upstream server.
+    pub fn on_upstream_rx(&mut self, data: &[u8]) -> Result<MitmStep> {
+        let (decrypted, to_upstream) = self.receive_upstream_rx(data)?;
+        let to_guest = self.queue_guest_rx(&decrypted)?;
         Ok(MitmStep {
             to_guest,
             to_upstream,

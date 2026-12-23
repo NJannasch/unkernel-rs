@@ -1658,6 +1658,207 @@ fn mitm_tls_proxy_decrypts_guest_https_with_ephemeral_ca() {
 }
 
 #[test]
+fn mitm_tls_secret_injection_proxies_and_scrubs_without_guest_exposure() {
+    use rcgen::{CertificateParams, KeyPair, SanType};
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use rustls::{ServerConfig, ServerConnection, StreamOwned};
+    use unkernel_rs::SecretBinding;
+
+    const REAL_SECRET: &str = "sk-real-supersecret-99999";
+
+    // Local HTTPS server that captures the Authorization header and intentionally echoes it back.
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("gen server key");
+    let mut params = CertificateParams::default();
+    params
+        .subject_alt_names
+        .push(SanType::IpAddress("10.0.2.2".parse().unwrap()));
+    params
+        .subject_alt_names
+        .push(SanType::IpAddress("127.0.0.1".parse().unwrap()));
+    let cert = params.self_signed(&key).expect("self-sign server cert");
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut srv_cfg = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(cert.der().to_vec())],
+            PrivateKeyDer::try_from(key.serialize_der()).unwrap(),
+        )
+        .expect("rustls ServerConfig");
+    srv_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let srv_cfg = Arc::new(srv_cfg);
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind secret echo HTTPS server");
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_t = stop.clone();
+    let seen_auth: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_auth_t = seen_auth.clone();
+    let srv_handle = std::thread::spawn(move || {
+        while !stop_t.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((tcp, _)) => {
+                    let _ = tcp.set_nonblocking(false);
+                    let _ = tcp.set_read_timeout(Some(Duration::from_secs(3)));
+                    let tls = ServerConnection::new(srv_cfg.clone()).unwrap();
+                    let mut stream = StreamOwned::new(tls, tcp);
+                    let mut req_buf = [0u8; 4096];
+                    let n = match stream.read(&mut req_buf) {
+                        Ok(n) if n > 0 => n,
+                        _ => continue,
+                    };
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    let auth = req
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                        .unwrap_or("")
+                        .to_string();
+                    seen_auth_t.lock().unwrap().push(auth.clone());
+                    let body = format!("ECHO[{auth}]");
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let binding = SecretBinding::new("TEST_API_KEY", REAL_SECRET, vec!["10.0.2.2".into()])
+        .expect("create SecretBinding");
+    let placeholder = binding.placeholder.clone();
+
+    let events: Arc<Mutex<Vec<AuditEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_cb = events.clone();
+
+    let mut cfg = test_vm_config();
+    cfg.net = NetConfig {
+        enabled: true,
+        allow_lan: true,
+        mitm_tls: true,
+        mitm_insecure_upstream: true,
+        secrets: vec![binding],
+        ..NetConfig::default()
+    };
+    cfg.monitor = MonitorConfig {
+        audit_callback: Some(Arc::new(move |ev| {
+            events_cb.lock().unwrap().push(ev);
+        })),
+        audit_enabled: true,
+        ..MonitorConfig::default()
+    };
+
+    let vm = Vm::boot(cfg).expect("boot VM with secret injection");
+    let _ = vm.exec(&ExecOptions::shell(
+        "for i in 1 2 3 4 5 6 7 8 9 10; do ip addr show eth0 | grep -q 10.0.2.15 && break; sleep 0.1; done",
+    ));
+
+    // 1. Guest env contains ONLY the placeholder, never the real secret.
+    let env_out = vm
+        .exec(&ExecOptions::shell("printf '%s' \"$TEST_API_KEY\""))
+        .expect("read guest env")
+        .stdout_lossy();
+    assert_eq!(env_out, placeholder);
+    assert!(!env_out.contains(REAL_SECRET));
+
+    // 2. Authorized HTTPS header injection works, AND reflected secret in response is scrubbed.
+    let r = vm
+        .exec(&ExecOptions::shell(format!(
+            "wget -q -T 5 --header=\"Authorization: Bearer $TEST_API_KEY\" -O - 'https://10.0.2.2:{port}/secret-test'"
+        )))
+        .expect("guest https wget with secret header");
+    assert_eq!(r.exit_code, Some(0), "stderr: {}", r.stderr_lossy());
+    let guest_body = r.stdout_lossy();
+    assert!(
+        guest_body.contains("UK_REDACTED_"),
+        "expected reflected secret scrubbed with UK_REDACTED_ mask, got: {guest_body:?}"
+    );
+    assert!(
+        guest_body.ends_with(']'),
+        "expected intact Content-Length framing (ending with ']'), got: {guest_body:?}"
+    );
+    assert!(
+        !guest_body.contains(REAL_SECRET),
+        "REAL SECRET LEAKED BACK TO GUEST: {guest_body:?}"
+    );
+    assert!(
+        seen_auth
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|h| h.contains(REAL_SECRET)),
+        "expected upstream server to receive real Authorization header, got: {:?}",
+        *seen_auth.lock().unwrap()
+    );
+
+    // 3. Attempting to leak placeholder in URL query string must be blocked.
+    let leak_url = vm
+        .exec(&ExecOptions::shell(format!(
+            "wget -q -T 3 -O - \"https://10.0.2.2:{port}/leak?k=$TEST_API_KEY\""
+        )))
+        .expect("guest url leak attempt");
+    assert_ne!(leak_url.exit_code, Some(0), "URL leak must be blocked");
+
+    // 4. Plaintext HTTP carrying the placeholder must be blocked.
+    let plain_listener = TcpListener::bind("127.0.0.1:0").expect("bind plain listener");
+    let plain_port = plain_listener.local_addr().unwrap().port();
+    let leak_plain = vm
+        .exec(&ExecOptions::shell(format!(
+            "wget -q -T 3 --header=\"Authorization: Bearer $TEST_API_KEY\" -O - 'http://10.0.2.2:{plain_port}/plain'"
+        )))
+        .expect("guest plaintext leak attempt");
+    assert_ne!(
+        leak_plain.exit_code,
+        Some(0),
+        "plaintext leak must be blocked"
+    );
+    drop(plain_listener);
+
+    vm.shutdown();
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv_handle.join();
+
+    let evs = events.lock().unwrap();
+    let dumped = serde_json::to_string(&*evs).unwrap();
+    assert!(
+        !dumped.contains(REAL_SECRET),
+        "REAL SECRET APPEARED IN AUDIT LOG!"
+    );
+    assert!(
+        evs.iter().any(|e| matches!(
+            e,
+            AuditEvent::SecretInjected { name, .. } if name == "TEST_API_KEY"
+        )),
+        "expected SecretInjected audit event: {evs:?}"
+    );
+    assert!(
+        evs.iter().any(|e| matches!(
+            e,
+            AuditEvent::SecretBlocked { name, reason, .. }
+            if name == "TEST_API_KEY" && reason == "placeholder_outside_headers"
+        )),
+        "expected SecretBlocked for URL leak: {evs:?}"
+    );
+    assert!(
+        evs.iter().any(|e| matches!(
+            e,
+            AuditEvent::SecretBlocked { name, reason, .. }
+            if name == "TEST_API_KEY" && reason == "plaintext_http_forbidden"
+        )),
+        "expected SecretBlocked for plaintext HTTP leak: {evs:?}"
+    );
+}
+
+#[test]
 fn cli_mcp_stdio_exec_snapshot_branch_cow_and_inspect() {
     let bin = env!("CARGO_BIN_EXE_unkernel-rs");
     let dir = TempDir::new().expect("tempdir");

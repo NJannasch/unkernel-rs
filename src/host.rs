@@ -3031,6 +3031,7 @@ fn compute_allow_outbound_tcp(cfg: &VmConfig) -> bool {
         || !cfg.net.allow_hosts.is_empty()
         || cfg.net.vmi_tls
         || cfg.net.mitm_tls
+        || !cfg.net.secrets.is_empty()
         || cfg.monitor.ask_net)
         && !cfg.net.sinkhole
         && !cfg.net.deny_all_egress
@@ -3105,6 +3106,7 @@ impl Vm {
             || !forwards.is_empty()
             || cfg.net.vmi_tls
             || cfg.net.mitm_tls
+            || !cfg.net.secrets.is_empty()
             || cfg.monitor.ask_net;
         if net_enabled && cfg.net_device.is_some() {
             bail!("VmConfig.net_device cannot be combined with NAT networking settings in net");
@@ -3424,7 +3426,7 @@ impl Vm {
         }
         *state.vsock.lock().unwrap() = Some(vsock.clone());
 
-        let mitm_ca = if cfg.net.mitm_tls || cfg.net.sinkhole {
+        let mitm_ca = if cfg.net.mitm_tls || !cfg.net.secrets.is_empty() || cfg.net.sinkhole {
             Some(MitmCa::generate(cfg.net.mitm_insecure_upstream)?)
         } else {
             None
@@ -3671,6 +3673,24 @@ impl Vm {
             }
         }
 
+        // Export ONLY secret placeholders (never real secret values) into guest profile.d.
+        if !cfg.net.secrets.is_empty() {
+            let mut profile = String::new();
+            for b in &cfg.net.secrets {
+                profile.push_str(&format!("export {}='{}'\n", b.name, b.placeholder));
+            }
+            let mut install_secrets = ExecOptions::shell(
+                "mkdir -p /etc/profile.d && cat > /etc/profile.d/unkernel-secrets.sh && chmod 644 /etc/profile.d/unkernel-secrets.sh",
+            );
+            install_secrets.user = Some("root".to_string());
+            install_secrets.stdin = Some(profile.into_bytes());
+            install_secrets.timeout_ms = Some(5_000);
+            if let Err(e) = exec_subprocess(&vsock, &install_secrets) {
+                state.stop_workers(1);
+                return Err(e.context("install guest secret placeholders"));
+            }
+        }
+
         // Mount configured host directories via 9P2000.L over vsock (including :cow overlays)
         for (index, m) in cfg.mounts.iter().enumerate() {
             let want = m.guest_path.trim_end_matches('/');
@@ -3751,6 +3771,19 @@ impl Vm {
             }
             bail!("VM has already exited");
         }
+        let mut injected_opts;
+        let opts = if !self.boot_config.net.secrets.is_empty() {
+            injected_opts = opts.clone();
+            for b in &self.boot_config.net.secrets {
+                injected_opts
+                    .env
+                    .entry(b.name.clone())
+                    .or_insert_with(|| b.placeholder.clone());
+            }
+            &injected_opts
+        } else {
+            opts
+        };
         let res = if let Some(oci) = &self.oci_config {
             let mut wrapped = opts.clone();
             let mut chroot_args = vec!["/mnt/oci".to_string(), opts.program.clone()];

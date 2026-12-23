@@ -171,9 +171,13 @@ struct CommonVmArgs {
     #[arg(long)]
     mitm_tls: bool,
 
-    /// Skip upstream server certificate verification in --mitm-tls mode (for self-signed local lab servers)
+    /// Skip upstream server certificate verification in `--mitm-tls` mode (for self-signed local lab servers)
     #[arg(long)]
     mitm_insecure_upstream: bool,
+
+    /// Host-side secret placeholder injection (`[NAME=]ENV_VAR@host[,host2]`, implies --mitm-tls & --net)
+    #[arg(long = "secret")]
+    secrets: Vec<String>,
 
     /// Zero-egress fake-internet 200-OK sinkhole: resolve all DNS locally and answer HTTP/HTTPS with 200 OK while auditing payloads
     #[arg(long)]
@@ -308,11 +312,19 @@ impl CommonVmArgs {
             );
         }
 
+        let mut secret_bindings = Vec::with_capacity(self.secrets.len());
+        for spec in &self.secrets {
+            secret_bindings.push(
+                unkernel_rs::parse_secret_spec(spec).map_err(|e| wasmtime::format_err!("{e}"))?,
+            );
+        }
+
         let explicit_egress = self.net
             || self.sinkhole
             || !self.allow_hosts.is_empty()
             || vmi_tls
             || self.mitm_tls
+            || !secret_bindings.is_empty()
             || self.ask_net;
         let has_port_forwards = !port_forwards.is_empty();
         let net_enabled = explicit_egress || has_port_forwards;
@@ -350,8 +362,9 @@ impl CommonVmArgs {
                 port_forwards,
                 vmi_tls,
                 tls_keylog_file,
-                mitm_tls: self.mitm_tls,
+                mitm_tls: self.mitm_tls || !secret_bindings.is_empty(),
                 mitm_insecure_upstream: self.mitm_insecure_upstream,
+                secrets: secret_bindings,
             },
             switch: None,
             net_device: None,

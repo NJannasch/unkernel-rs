@@ -9,6 +9,7 @@
 //! - Optional `allow_hosts` domain allowlist enforced on BOTH DNS lookup and TCP connect.
 
 mod preface;
+mod secrets;
 use crate::limits::{FrameQueue, WorkerPermit, Workers};
 use crate::monitor::{
     ApprovalKind, AuditEvent, Monitor, extract_http_request, extract_tls_sni, format_net_target,
@@ -20,6 +21,10 @@ use crate::tls_inspect::{
 };
 use crate::vmi::ProcInfo;
 use preface::{MitmHttpGate, Preface};
+use secrets::{
+    RewriteOutcome, SecretScrubber, contains_any_placeholder, rewrite_http_request_secrets,
+};
+pub use secrets::{SecretBinding, parse_secret_spec};
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Cursor, Read, Write};
@@ -486,6 +491,11 @@ pub struct NetConfig {
     /// Skip upstream server certificate verification in `--mitm-tls` mode (for local self-signed
     /// forensic lab servers; defaults to `false`).
     pub mitm_insecure_upstream: bool,
+    /// Host-side secret bindings: only random placeholders enter the guest env; real secrets are
+    /// injected exclusively into validated HTTPS `--mitm-tls` request headers to allowed hosts.
+    /// Never serialized into `.uksnap` snapshots.
+    #[serde(skip)]
+    pub secrets: Vec<SecretBinding>,
 }
 
 type RaiseIrqFn = Arc<dyn Fn() + Send + Sync>;
@@ -521,6 +531,7 @@ struct TcpConn {
     preface: Preface,
     mitm_http: MitmHttpGate,
     mitm_host_approved: bool,
+    rx_scrubber: SecretScrubber,
     sinkhole: Option<SinkholeSession>,
     tx_lock: Arc<Mutex<()>>,
     connected_ok: bool,
@@ -1485,6 +1496,7 @@ impl NetStack {
                 preface: Preface::default(),
                 mitm_http: MitmHttpGate::default(),
                 mitm_host_approved: false,
+                rx_scrubber: SecretScrubber::default(),
                 sinkhole: sinkhole_session,
                 tx_lock: Arc::default(),
                 connected_ok: false,
@@ -1834,9 +1846,19 @@ impl NetStack {
             match reader.read(&mut buf) {
                 Ok(0) => {
                     let mitm = { conn.lock().unwrap().mitm.clone() };
-                    let close_bytes = mitm
-                        .map(|m| m.lock().unwrap().on_upstream_eof())
-                        .unwrap_or_default();
+                    let mut close_bytes = Vec::new();
+                    if let Some(m) = mitm {
+                        if !self.cfg.secrets.is_empty() {
+                            let tail =
+                                { conn.lock().unwrap().rx_scrubber.flush(&self.cfg.secrets) };
+                            if !tail.is_empty()
+                                && let Ok(enc) = m.lock().unwrap().queue_guest_rx(&tail)
+                            {
+                                close_bytes.extend_from_slice(&enc);
+                            }
+                        }
+                        close_bytes.extend_from_slice(&m.lock().unwrap().on_upstream_eof());
+                    }
                     let mut c = conn.lock().unwrap();
                     if c.state == TcpState::Closed {
                         return;
@@ -1867,37 +1889,67 @@ impl NetStack {
                         )
                     };
                     if let Some(m) = mitm {
-                        let step = match m.lock().unwrap().on_upstream_rx(&buf[..n]) {
-                            Ok(s) => s,
-                            Err(_) => {
-                                self.close_conn(&conn);
-                                return;
-                            }
+                        let (decrypted, to_upstream, to_guest) = if !self.cfg.secrets.is_empty() {
+                            let (dec, to_up) =
+                                match m.lock().unwrap().receive_upstream_rx(&buf[..n]) {
+                                    Ok(pair) => pair,
+                                    Err(_) => {
+                                        self.close_conn(&conn);
+                                        return;
+                                    }
+                                };
+                            let scrubbed = if !dec.is_empty() {
+                                conn.lock()
+                                    .unwrap()
+                                    .rx_scrubber
+                                    .scrub_chunk(&dec, &self.cfg.secrets)
+                            } else {
+                                Vec::new()
+                            };
+                            let to_g = if !scrubbed.is_empty() {
+                                match m.lock().unwrap().queue_guest_rx(&scrubbed) {
+                                    Ok(enc) => enc,
+                                    Err(_) => {
+                                        self.close_conn(&conn);
+                                        return;
+                                    }
+                                }
+                            } else {
+                                Vec::new()
+                            };
+                            (scrubbed, to_up, to_g)
+                        } else {
+                            let step = match m.lock().unwrap().on_upstream_rx(&buf[..n]) {
+                                Ok(s) => s,
+                                Err(_) => {
+                                    self.close_conn(&conn);
+                                    return;
+                                }
+                            };
+                            (step.decrypted, step.to_upstream, step.to_guest)
                         };
-                        if !step.to_upstream.is_empty()
-                            && reader.write_all(&step.to_upstream).is_err()
-                        {
+                        if !to_upstream.is_empty() && reader.write_all(&to_upstream).is_err() {
                             self.close_conn(&conn);
                             return;
                         }
-                        if !step.decrypted.is_empty() {
+                        if !decrypted.is_empty() {
                             self.emit_decrypted_tls(
                                 key.dst_ip,
                                 eff_domain,
                                 key.dst_port,
                                 "mitm",
                                 "rx",
-                                &step.decrypted,
+                                &decrypted,
                                 proc_info,
                             );
                         }
-                        if !step.to_guest.is_empty() {
+                        if !to_guest.is_empty() {
                             let mut c = conn.lock().unwrap();
                             if c.state == TcpState::Closed {
                                 return;
                             }
-                            c.bytes_rx += step.to_guest.len() as u64;
-                            if !c.enqueue(&step.to_guest) {
+                            c.bytes_rx += to_guest.len() as u64;
+                            if !c.enqueue(&to_guest) {
                                 drop(c);
                                 self.reject_conn(&conn);
                                 return;
@@ -1994,6 +2046,7 @@ impl NetStack {
             preface: Preface::default(),
             mitm_http: MitmHttpGate::default(),
             mitm_host_approved: false,
+            rx_scrubber: SecretScrubber::default(),
             sinkhole: None,
             tx_lock: Arc::default(),
             connected_ok: false,
@@ -2609,7 +2662,7 @@ impl NetStack {
                                 // Verify decrypted HTTP Host matches outer SNI and policy before forwarding.
                                 let require_http =
                                     !self.cfg.allow_hosts.is_empty() && dst_port == 443;
-                                let (approved_bytes, needs_host_approval) = {
+                                let (approved_bytes, needs_host_approval, http_host) = {
                                     let mut c = conn.lock().unwrap();
                                     let filtered = c.mitm_http.filter(
                                         decrypted,
@@ -2623,15 +2676,17 @@ impl NetStack {
                                     );
                                     match filtered {
                                         Ok(bytes) => {
+                                            let host_now =
+                                                c.mitm_http.http_host().map(str::to_owned);
                                             let host_to_ask = if outer_sni.is_none()
                                                 && self.ask_net_active()
                                                 && !c.mitm_host_approved
                                             {
-                                                c.mitm_http.http_host().map(str::to_owned)
+                                                host_now.clone()
                                             } else {
                                                 None
                                             };
-                                            (bytes, host_to_ask)
+                                            (bytes, host_to_ask, host_now)
                                         }
                                         Err(()) => {
                                             drop(c);
@@ -2658,7 +2713,54 @@ impl NetStack {
                                     }
                                     conn.lock().unwrap().mitm_host_approved = true;
                                 }
-                                approved_bytes
+                                if !self.cfg.secrets.is_empty() && !approved_bytes.is_empty() {
+                                    let eff_host = http_host.as_deref().or(outer_sni.as_deref());
+                                    match rewrite_http_request_secrets(
+                                        &approved_bytes,
+                                        eff_host,
+                                        true,
+                                        &self.cfg.secrets,
+                                    ) {
+                                        RewriteOutcome::Forward { bytes, injected } => {
+                                            if let Some(mon) = &self.monitor {
+                                                let host_str =
+                                                    eff_host.map(str::to_string).unwrap_or_else(
+                                                        || Ipv4Addr::from(dst_ip).to_string(),
+                                                    );
+                                                for name in injected {
+                                                    mon.emit(AuditEvent::SecretInjected {
+                                                        ts_ms: now_unix_ms(),
+                                                        name,
+                                                        host: host_str.clone(),
+                                                        port: dst_port,
+                                                        proc: proc_info.clone(),
+                                                    });
+                                                }
+                                            }
+                                            bytes
+                                        }
+                                        RewriteOutcome::Blocked { name, reason } => {
+                                            if let Some(mon) = &self.monitor {
+                                                let host_str =
+                                                    eff_host.map(str::to_string).unwrap_or_else(
+                                                        || Ipv4Addr::from(dst_ip).to_string(),
+                                                    );
+                                                mon.emit(AuditEvent::SecretBlocked {
+                                                    ts_ms: now_unix_ms(),
+                                                    name,
+                                                    host: host_str,
+                                                    port: dst_port,
+                                                    reason: reason.to_string(),
+                                                    proc: proc_info.clone(),
+                                                });
+                                            }
+                                            self.reject_conn(conn);
+                                            return;
+                                        }
+                                    }
+                                } else {
+                                    approved_bytes
+                                }
                             } else {
                                 Vec::new()
                             };
@@ -2692,6 +2794,25 @@ impl NetStack {
                                 proc_info.clone(),
                             );
                         }
+                    }
+                    if !self.cfg.secrets.is_empty()
+                        && let Some(name) = contains_any_placeholder(&data, &self.cfg.secrets)
+                    {
+                        if let Some(mon) = &self.monitor {
+                            let host_str = eff_domain
+                                .clone()
+                                .unwrap_or_else(|| Ipv4Addr::from(dst_ip).to_string());
+                            mon.emit(AuditEvent::SecretBlocked {
+                                ts_ms: now_unix_ms(),
+                                name,
+                                host: host_str,
+                                port: dst_port,
+                                reason: "plaintext_http_forbidden".to_string(),
+                                proc: proc_info.clone(),
+                            });
+                        }
+                        self.reject_conn(conn);
+                        return;
                     }
                     if s.write_all(&data).is_err() {
                         should_close = true;
