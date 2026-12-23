@@ -199,6 +199,9 @@ unkernel-rs exec --sandbox --vmi-tls --tls-keylog ./sslkeylog.txt --audit \
 unkernel-rs exec --sandbox --mitm-tls --audit -- wget -qO- https://example.com
 unkernel-rs exec --sandbox --sinkhole --time-warp --audit -- wget -qO- https://evil.example/exfil
 
+# Host-side secret injection (guest only sees UK_SECRET_* placeholder; real value injected in HTTPS headers)
+unkernel-rs exec --sandbox --secret GITHUB_TOKEN@api.github.com -- sh -c 'wget -qO- --header="Authorization: Bearer $GITHUB_TOKEN" https://api.github.com/user'
+
 # Persistent sparse 4 GiB ext4 overlay disk + immutable COW snapshot reuse
 unkernel-rs exec --sandbox --net --allow-host alpinelinux.org \
   --disk ./state.ext4 -u root -- apk add --no-cache jq
@@ -310,6 +313,10 @@ Unit and live Linux VM integration tests cover `kwpatch` SHA-256 identity, `exec
 </details>
 
 ---
+
+## Release Notes
+
+See [CHANGELOG.md](CHANGELOG.md) and [GitHub Releases](https://github.com/NJannasch/unkernel-rs/releases).
 
 ## Licensing
 

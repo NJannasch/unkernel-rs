@@ -157,6 +157,7 @@ fn build_net_config(
         tls_keylog_file,
         mitm_tls,
         mitm_insecure_upstream,
+        secrets: Vec::new(),
     })
 }
 

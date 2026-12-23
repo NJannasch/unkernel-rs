@@ -562,7 +562,7 @@ mod tests {
             req.as_bytes(),
             Some("api.github.com"),
             true,
-            &[b.clone()],
+            std::slice::from_ref(&b),
         ) {
             RewriteOutcome::Forward { bytes, injected } => {
                 let s = String::from_utf8(bytes).unwrap();
@@ -578,7 +578,7 @@ mod tests {
             req.as_bytes(),
             Some("sub.example.com"),
             true,
-            &[b.clone()],
+            std::slice::from_ref(&b),
         ) {
             RewriteOutcome::Forward { injected, .. } => {
                 assert_eq!(injected, vec!["GITHUB_TOKEN"]);
@@ -587,7 +587,12 @@ mod tests {
         }
 
         // Unauthorized host blocked.
-        match rewrite_http_request_secrets(req.as_bytes(), Some("evil.org"), true, &[b.clone()]) {
+        match rewrite_http_request_secrets(
+            req.as_bytes(),
+            Some("evil.org"),
+            true,
+            std::slice::from_ref(&b),
+        ) {
             RewriteOutcome::Blocked { name, reason } => {
                 assert_eq!(name, "GITHUB_TOKEN");
                 assert_eq!(reason, "unauthorized_host");
@@ -613,7 +618,12 @@ mod tests {
         let req = format!(
             "GET /org/repo.git/info/refs HTTP/1.1\r\nHost: github.com\r\nAuthorization: Basic {fake_creds}\r\n\r\n"
         );
-        match rewrite_http_request_secrets(req.as_bytes(), Some("github.com"), true, &[b.clone()]) {
+        match rewrite_http_request_secrets(
+            req.as_bytes(),
+            Some("github.com"),
+            true,
+            std::slice::from_ref(&b),
+        ) {
             RewriteOutcome::Forward { bytes, injected } => {
                 let s = String::from_utf8(bytes).unwrap();
                 let want = base64_encode(b"x-access-token:glpat_REAL9876");
@@ -644,7 +654,12 @@ mod tests {
             b.placeholder
         );
         assert_eq!(
-            rewrite_http_request_secrets(url_req.as_bytes(), Some("api.test"), true, &[b.clone()]),
+            rewrite_http_request_secrets(
+                url_req.as_bytes(),
+                Some("api.test"),
+                true,
+                std::slice::from_ref(&b)
+            ),
             RewriteOutcome::Blocked {
                 name: "API_KEY".into(),
                 reason: "placeholder_outside_headers",
@@ -673,9 +688,9 @@ mod tests {
         let mut scrubber = SecretScrubber::default();
         let mut out = Vec::new();
         for byte in full.as_bytes() {
-            out.extend_from_slice(&scrubber.scrub_chunk(&[*byte], &[b.clone()]));
+            out.extend_from_slice(&scrubber.scrub_chunk(&[*byte], std::slice::from_ref(&b)));
         }
-        out.extend_from_slice(&scrubber.flush(&[b.clone()]));
+        out.extend_from_slice(&scrubber.flush(std::slice::from_ref(&b)));
         let result = String::from_utf8(out).unwrap();
         assert_eq!(result.len(), full.len());
         assert!(result.contains("UK_REDACTED_"), "got: {result:?}");
