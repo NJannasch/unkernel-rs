@@ -7,7 +7,7 @@
 //! The VM is booted lazily on the first tool call so MCP `initialize` and `tools/list`
 //! respond in <5 ms without blocking client startup.
 
-use crate::host::{Vm, VmConfig, VmSnapshot};
+use crate::host::{RamSnapshot, Vm, VmConfig, VmSnapshot};
 use crate::kwtty::ExecOptions;
 use crate::monitor::AuditEvent;
 use cap_tempfile::cap_std::fs::{Dir, OpenOptions};
@@ -22,6 +22,7 @@ const MAX_AUDIT_RING: usize = 200;
 const MAX_MCP_LINE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_MCP_TIMEOUT_MS: u64 = 300_000;
 const MAX_MCP_SNAPSHOTS: usize = 64;
+const MAX_MCP_RAM_SNAPSHOTS: usize = 8;
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
 enum BoundedLine {
@@ -261,6 +262,7 @@ struct McpState {
     base_cfg: VmConfig,
     vm: Option<Vm>,
     snapshots: HashMap<String, VmSnapshot>,
+    ram_snapshots: HashMap<String, RamSnapshot>,
     store: SnapshotStore,
     audit_ring: Arc<Mutex<VecDeque<Value>>>,
 }
@@ -287,6 +289,7 @@ impl McpState {
             base_cfg: cfg,
             vm: None,
             snapshots: HashMap::new(),
+            ram_snapshots: HashMap::new(),
             store,
             audit_ring,
         }
@@ -416,6 +419,29 @@ fn tool_definitions() -> Value {
                     "guest_path": { "type": "string", "description": "Guest :cow mount path to discard (e.g. '/work')" }
                 },
                 "required": ["guest_path"]
+            }
+        },
+        {
+            "name": "vm_ram_snapshot",
+            "description": "Capture a named in-memory live-RAM (.ukram) snapshot of the running guest VM for offline forensic diffing via vm_diff_ram (capped at 8 named snapshots; reuse a name to overwrite).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Snapshot identifier (e.g. 'before_install')" }
+                },
+                "required": ["name"]
+            }
+        },
+        {
+            "name": "vm_diff_ram",
+            "description": "Deterministically diff two named live-RAM snapshots created by vm_ram_snapshot (4 KiB dirty pages, VMI process delta, and prioritized ELF/script/env/config/entropy/URL forensic artifacts).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "before": { "type": "string", "description": "Baseline RAM snapshot name" },
+                    "after": { "type": "string", "description": "Target RAM snapshot name" }
+                },
+                "required": ["before", "after"]
             }
         },
         {
@@ -648,6 +674,53 @@ fn call_tool(state: &mut McpState, name: &str, args: &Value) -> Result<Value> {
             vm.discard_workspace(gp)?;
             Ok(json!({ "discarded": true, "guest_path": gp }))
         }
+        "vm_ram_snapshot" => {
+            let snap_name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format_err!("missing required string argument 'name'"))?;
+            if !state.ram_snapshots.contains_key(snap_name)
+                && state.ram_snapshots.len() >= MAX_MCP_RAM_SNAPSHOTS
+            {
+                bail!(
+                    "RAM snapshot limit reached ({MAX_MCP_RAM_SNAPSHOTS}); overwrite an existing snapshot name"
+                );
+            }
+            let vm = state.ensure_vm()?;
+            let snap = vm.ram_snapshot()?;
+            let memory_bytes = snap.memory_bytes;
+            let saved_bytes = snap.saved_bytes();
+            let vmi_calibrated = snap.vmi_offsets().is_some();
+            state.ram_snapshots.insert(snap_name.to_string(), snap);
+            Ok(json!({
+                "name": snap_name,
+                "memory_bytes": memory_bytes,
+                "saved_bytes": saved_bytes,
+                "vmi_calibrated": vmi_calibrated,
+            }))
+        }
+        "vm_diff_ram" => {
+            let before = args
+                .get("before")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| format_err!("missing required string argument 'before'"))?;
+            let after = args
+                .get("after")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| format_err!("missing required string argument 'after'"))?;
+            let snap_before = state
+                .ram_snapshots
+                .get(before)
+                .ok_or_else(|| format_err!("unknown RAM snapshot {before:?}"))?;
+            let snap_after = state
+                .ram_snapshots
+                .get(after)
+                .ok_or_else(|| format_err!("unknown RAM snapshot {after:?}"))?;
+            let report = crate::ram_diff::diff_ram_snapshots(snap_before, snap_after)?;
+            Ok(serde_json::to_value(report)?)
+        }
         "vm_inspect" => {
             let max_events = args
                 .get("max_events")
@@ -677,10 +750,13 @@ fn call_tool(state: &mut McpState, name: &str, args: &Value) -> Result<Value> {
             };
             let mut snap_names: Vec<&String> = state.snapshots.keys().collect();
             snap_names.sort();
+            let mut ram_snap_names: Vec<&String> = state.ram_snapshots.keys().collect();
+            ram_snap_names.sort();
             Ok(json!({
                 "booted": booted,
                 "timings": timings,
                 "snapshots": snap_names,
+                "ram_snapshots": ram_snap_names,
                 "active_processes": procs,
                 "audit_events": events,
             }))
@@ -930,5 +1006,25 @@ mod tests {
         assert_eq!(clamp_timeout_ms(0), 1);
         assert_eq!(clamp_timeout_ms(30_000), 30_000);
         assert_eq!(clamp_timeout_ms(u64::MAX), MAX_MCP_TIMEOUT_MS);
+    }
+
+    #[test]
+    fn mcp_exposes_ram_snapshot_and_diff_ram_tools() -> Result<()> {
+        let defs = tool_definitions();
+        let arr = defs.as_array().expect("tool_definitions array");
+        assert!(arr.iter().any(|t| t["name"] == "vm_ram_snapshot"));
+        assert!(arr.iter().any(|t| t["name"] == "vm_diff_ram"));
+
+        let temp = tempfile::tempdir()?;
+        let store = SnapshotStore::open(&temp.path().join("snaps"))?;
+        let mut state = McpState::new(VmConfig::default(), store);
+        let err = call_tool(
+            &mut state,
+            "vm_diff_ram",
+            &json!({"before": "missing_a", "after": "missing_b"}),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("unknown RAM snapshot"));
+        Ok(())
     }
 }

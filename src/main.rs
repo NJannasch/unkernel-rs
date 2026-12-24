@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use unkernel_rs::cache::{
@@ -12,9 +12,9 @@ use unkernel_rs::cache::{
     prepare_artifacts_for_cpus,
 };
 use unkernel_rs::{
-    ApprovalDecision, AuditEvent, ExecOptions, MonitorConfig, MountSpec, NetConfig,
-    SwitchAttachment, VirtualSwitch, Vm, VmConfig, VmSnapshot, open_audit_file, peak_rss_mib,
-    terminal_approval_callback,
+    ApprovalDecision, AuditEvent, ExecOptions, MonitorConfig, MountSpec, NetConfig, RamSnapshot,
+    RestoreOptions, StepMeta, SwitchAttachment, TimelineConfig, TimelineRecorder, VirtualSwitch,
+    Vm, VmConfig, VmSnapshot, open_audit_file, peak_rss_mib, terminal_approval_callback,
 };
 use wasmtime::{Config, Engine, Result, bail};
 
@@ -230,6 +230,18 @@ struct CommonVmArgs {
     /// Bind a host TCP port (e.g. 127.0.0.1:2323) forwarding raw guest console stdin/stdout
     #[arg(long)]
     tcp_console: Option<String>,
+
+    /// Record bounded per-step live-RAM timeline checkpoints into DIR for time-travel & replay
+    #[arg(long)]
+    timeline: Option<PathBuf>,
+
+    /// Maximum number of live .ukram snapshots retained in --timeline (oldest pruned first)
+    #[arg(long, default_value_t = unkernel_rs::timeline::DEFAULT_MAX_STEPS)]
+    timeline_max_steps: usize,
+
+    /// Maximum disk usage (MiB) for .ukram snapshots retained in --timeline
+    #[arg(long, default_value_t = 64)]
+    timeline_max_mb: u64,
 }
 
 impl CommonVmArgs {
@@ -556,6 +568,64 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+
+    /// Inspect, fork, or prune recorded live-RAM timelines (--timeline)
+    Replay {
+        /// Timeline directory containing timeline.jsonl and step-*.ukram files
+        dir: PathBuf,
+
+        #[command(subcommand)]
+        action: ReplayAction,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum ReplayAction {
+    /// List recorded timeline steps and current disk usage vs budget
+    List,
+
+    /// Show full forensic metadata for a single step
+    Inspect {
+        /// Step index to inspect
+        step: u64,
+
+        /// Emit JSON output
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Restore a saved step's live RAM snapshot and run a command or interactive shell
+    Fork {
+        /// Step index to restore
+        step: u64,
+
+        #[command(flatten)]
+        vm: Box<CommonVmArgs>,
+
+        /// Optional command to run (omit for interactive PTY shell)
+        #[arg(last = true)]
+        cmd: Vec<String>,
+    },
+
+    /// Prune saved .ukram blobs while preserving lightweight timeline.jsonl metadata
+    Prune {
+        /// Number of newest live .ukram blobs to keep
+        #[arg(long, default_value_t = 0)]
+        keep: usize,
+    },
+
+    /// Diff two saved .ukram live-RAM snapshots offline (4 KiB pages, processes, artifacts)
+    DiffRam {
+        /// Baseline step index
+        step_a: u64,
+
+        /// Target step index
+        step_b: u64,
+
+        /// Emit structured JSON output
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Deserialize)]
@@ -582,6 +652,18 @@ struct ServeRequest {
     snapshot: Option<String>,
     #[serde(default)]
     restore: Option<String>,
+    #[serde(default)]
+    checkpoint: Option<String>,
+    #[serde(default)]
+    rewind: Option<u64>,
+    #[serde(default)]
+    timeline: bool,
+    #[serde(default)]
+    timeline_prune: bool,
+    #[serde(default)]
+    timeline_keep: Option<usize>,
+    #[serde(default)]
+    diff_ram: Option<[u64; 2]>,
     #[serde(default)]
     approve: Option<u64>,
     #[serde(default)]
@@ -617,6 +699,10 @@ struct ServeResponse {
     signal: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checkpoint_step: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ram_bytes: Option<u64>,
 }
 
 fn main() -> ExitCode {
@@ -679,6 +765,7 @@ fn run() -> Result<i32> {
             run_steps,
             json,
         } => cmd_lab(vm, nodes, node_names, pcap, run_steps, json),
+        Commands::Replay { dir, action } => cmd_replay(dir, action),
     }
 }
 
@@ -1076,11 +1163,32 @@ fn cmd_serve(vm_args: CommonVmArgs) -> Result<i32> {
     let ready_gate = Arc::new(AtomicBool::new(false));
     let cfg = vm_args.to_vm_config_with_serve_out(Some(out.clone()), Some(ready_gate.clone()))?;
     let mut vm = Arc::new(Vm::boot(cfg)?);
+    let vm_gen = Arc::new(AtomicU64::new(0));
     let mut snapshots: HashMap<String, VmSnapshot> = HashMap::new();
+    let timeline = if let Some(ref tl_dir) = vm_args.timeline {
+        let mut tl_cfg = TimelineConfig::new(tl_dir);
+        tl_cfg.max_steps = vm_args.timeline_max_steps;
+        tl_cfg.max_bytes = vm_args.timeline_max_mb.saturating_mul(1024 * 1024);
+        let mut rec = TimelineRecorder::open(tl_cfg)?;
+        if rec.steps().is_empty() {
+            let _ = rec.record_step(
+                &vm,
+                StepMeta {
+                    kind: "boot".into(),
+                    label: "clean boot".into(),
+                    capture_ram: true,
+                    ..StepMeta::default()
+                },
+            );
+        }
+        Some(Arc::new(Mutex::new(rec)))
+    } else {
+        None
+    };
     let timings = vm.timings();
     let sb = vm.sandbox_status().clone();
 
-    let ready = serde_json::json!({
+    let mut ready = serde_json::json!({
         "ready": true,
         "timings": timings,
         "vmi_calibrated": vm.vmi_offsets().is_some(),
@@ -1097,6 +1205,9 @@ fn cmd_serve(vm_args: CommonVmArgs) -> Result<i32> {
             "freeze_on_ask": vm_args.freeze_on_ask,
         }
     });
+    if let Some(ref tl) = timeline {
+        ready["timeline"] = serde_json::to_value(tl.lock().unwrap().stats())?;
+    }
     write_json_line(&out, &ready)?;
     ready_gate.store(true, Ordering::Release);
 
@@ -1117,6 +1228,8 @@ fn cmd_serve(vm_args: CommonVmArgs) -> Result<i32> {
                         "request line exceeds {} MiB limit",
                         MAX_STDIN_LINE_BYTES / (1024 * 1024)
                     )),
+                    checkpoint_step: None,
+                    ram_bytes: None,
                 };
                 write_json_line(&out, &resp)?;
                 continue;
@@ -1139,6 +1252,8 @@ fn cmd_serve(vm_args: CommonVmArgs) -> Result<i32> {
                     exit_code: None,
                     signal: None,
                     error: Some(format!("invalid JSON: {e}")),
+                    checkpoint_step: None,
+                    ram_bytes: None,
                 };
                 write_json_line(&out, &resp)?;
                 continue;
@@ -1287,6 +1402,7 @@ fn cmd_serve(vm_args: CommonVmArgs) -> Result<i32> {
                         Ok(branch_vm) => {
                             let timings = branch_vm.timings();
                             let vmi_calibrated = branch_vm.vmi_offsets().is_some();
+                            vm_gen.fetch_add(1, Ordering::AcqRel);
                             let old_vm = std::mem::replace(&mut vm, Arc::new(branch_vm));
                             if old_vm.is_paused() || !old_vm.pending_approvals().is_empty() {
                                 old_vm.monitor().shutdown();
@@ -1321,6 +1437,227 @@ fn cmd_serve(vm_args: CommonVmArgs) -> Result<i32> {
             write_json_line(&out, &resp)?;
             continue;
         }
+        if req.timeline {
+            let resp = match &timeline {
+                Some(tl) => {
+                    let rec = tl.lock().unwrap();
+                    serde_json::json!({
+                        "id": req.id,
+                        "ok": true,
+                        "steps": rec.steps(),
+                        "stats": rec.stats(),
+                    })
+                }
+                None => serde_json::json!({
+                    "id": req.id,
+                    "ok": false,
+                    "error": "timeline recording is not enabled (start serve with --timeline DIR)",
+                }),
+            };
+            write_json_line(&out, &resp)?;
+            continue;
+        }
+        if req.timeline_prune {
+            let keep = req.timeline_keep.unwrap_or(0);
+            let resp = match &timeline {
+                Some(tl) => {
+                    let mut rec = tl.lock().unwrap();
+                    match rec.prune_all_blobs(keep) {
+                        Ok((pruned, freed_bytes)) => serde_json::json!({
+                            "id": req.id,
+                            "ok": true,
+                            "pruned": pruned,
+                            "freed_bytes": freed_bytes,
+                            "stats": rec.stats(),
+                        }),
+                        Err(e) => serde_json::json!({
+                            "id": req.id,
+                            "ok": false,
+                            "error": format!("{e:#}"),
+                        }),
+                    }
+                }
+                None => serde_json::json!({
+                    "id": req.id,
+                    "ok": false,
+                    "error": "timeline recording is not enabled",
+                }),
+            };
+            write_json_line(&out, &resp)?;
+            continue;
+        }
+        if let Some([step_a, step_b]) = req.diff_ram {
+            let resp = match &timeline {
+                Some(tl) => {
+                    let paths = {
+                        let rec = tl.lock().unwrap();
+                        rec.ram_snapshot_path(step_a)
+                            .and_then(|pa| rec.ram_snapshot_path(step_b).map(|pb| (pa, pb)))
+                    };
+                    match paths {
+                        Ok((path_a, path_b)) => match unkernel_rs::diff_ram_files(&path_a, &path_b)
+                        {
+                            Ok(report) => serde_json::json!({
+                                "id": req.id,
+                                "ok": true,
+                                "step_a": step_a,
+                                "step_b": step_b,
+                                "report": report,
+                            }),
+                            Err(e) => serde_json::json!({
+                                "id": req.id,
+                                "ok": false,
+                                "error": format!("{e:#}"),
+                            }),
+                        },
+                        Err(e) => serde_json::json!({
+                            "id": req.id,
+                            "ok": false,
+                            "error": format!("{e:#}"),
+                        }),
+                    }
+                }
+                None => serde_json::json!({
+                    "id": req.id,
+                    "ok": false,
+                    "error": "timeline recording is not enabled (start serve with --timeline DIR)",
+                }),
+            };
+            write_json_line(&out, &resp)?;
+            continue;
+        }
+        if let Some(label) = req.checkpoint {
+            let resp = match &timeline {
+                Some(tl) => {
+                    let mut rec = tl.lock().unwrap();
+                    let lbl = if label.trim().is_empty() {
+                        "manual checkpoint".to_string()
+                    } else {
+                        label
+                    };
+                    match rec.record_step(
+                        &vm,
+                        StepMeta {
+                            kind: "manual".into(),
+                            label: lbl,
+                            capture_ram: true,
+                            ..StepMeta::default()
+                        },
+                    ) {
+                        Ok(step) => serde_json::json!({
+                            "id": req.id,
+                            "ok": true,
+                            "step": step,
+                            "stats": rec.stats(),
+                        }),
+                        Err(e) => serde_json::json!({
+                            "id": req.id,
+                            "ok": false,
+                            "error": format!("{e:#}"),
+                        }),
+                    }
+                }
+                None => serde_json::json!({
+                    "id": req.id,
+                    "ok": false,
+                    "error": "timeline recording is not enabled (start serve with --timeline DIR)",
+                }),
+            };
+            write_json_line(&out, &resp)?;
+            continue;
+        }
+        if let Some(target_step) = req.rewind {
+            workers.retain(|h| !h.is_finished());
+            let resp = if !workers.is_empty() {
+                serde_json::json!({
+                    "id": req.id,
+                    "ok": false,
+                    "error": "cannot rewind while commands are running",
+                })
+            } else if let Some(ref tl) = timeline {
+                let path_res = tl.lock().unwrap().ram_snapshot_path(target_step);
+                match path_res {
+                    Ok(path) => match vm_args
+                        .to_vm_config_with_serve_out(Some(out.clone()), Some(ready_gate.clone()))
+                    {
+                        Ok(fresh_cfg) => {
+                            let t_restore = Instant::now();
+                            match RamSnapshot::load_with_config(&path, &fresh_cfg) {
+                                Ok(snap) => {
+                                    let mut restore_opts = RestoreOptions::new()
+                                        .net(fresh_cfg.net.clone())
+                                        .monitor(fresh_cfg.monitor.clone())
+                                        .mounts(fresh_cfg.mounts.clone())
+                                        .offline(fresh_cfg.offline);
+                                    if let Some(t) = fresh_cfg.vm_timeout {
+                                        restore_opts = restore_opts.vm_timeout(t);
+                                    }
+                                    let branch_res = snap.restore_with_options(restore_opts);
+                                    drop(snap); // Immediately free loaded snapshot buffers.
+                                    match branch_res {
+                                        Ok(branch_vm) => {
+                                            let restore_ms = t_restore.elapsed().as_millis() as u64;
+                                            let vmi_calibrated = branch_vm.vmi_offsets().is_some();
+                                            vm_gen.fetch_add(1, Ordering::AcqRel);
+                                            let old_vm =
+                                                std::mem::replace(&mut vm, Arc::new(branch_vm));
+                                            if old_vm.is_paused()
+                                                || !old_vm.pending_approvals().is_empty()
+                                            {
+                                                old_vm.monitor().shutdown();
+                                            }
+                                            old_vm.shutdown();
+                                            let mut rec = tl.lock().unwrap();
+                                            let new_step = rec
+                                                .record_rewind(target_step, restore_ms)
+                                                .ok()
+                                                .map(|s| s.step);
+                                            serde_json::json!({
+                                                "id": req.id,
+                                                "ok": true,
+                                                "restored_step": target_step,
+                                                "new_step": new_step,
+                                                "restore_ms": restore_ms,
+                                                "vmi_calibrated": vmi_calibrated,
+                                                "stats": rec.stats(),
+                                            })
+                                        }
+                                        Err(e) => serde_json::json!({
+                                            "id": req.id,
+                                            "ok": false,
+                                            "error": format!("rewind restore failed: {e:#}"),
+                                        }),
+                                    }
+                                }
+                                Err(e) => serde_json::json!({
+                                    "id": req.id,
+                                    "ok": false,
+                                    "error": format!("load RAM snapshot failed: {e:#}"),
+                                }),
+                            }
+                        }
+                        Err(e) => serde_json::json!({
+                            "id": req.id,
+                            "ok": false,
+                            "error": format!("{e:#}"),
+                        }),
+                    },
+                    Err(e) => serde_json::json!({
+                        "id": req.id,
+                        "ok": false,
+                        "error": format!("{e:#}"),
+                    }),
+                }
+            } else {
+                serde_json::json!({
+                    "id": req.id,
+                    "ok": false,
+                    "error": "timeline recording is not enabled (start serve with --timeline DIR)",
+                })
+            };
+            write_json_line(&out, &resp)?;
+            continue;
+        }
         if let Some(approval_id) = req.approve {
             let Some(decision) = req.decision else {
                 let resp = serde_json::json!({
@@ -1343,6 +1680,11 @@ fn cmd_serve(vm_args: CommonVmArgs) -> Result<i32> {
             continue;
         }
 
+        let cmd_desc = req.cmd.clone().or_else(|| {
+            req.program
+                .as_ref()
+                .map(|p| format!("{p} {}", req.args.join(" ")).trim().to_string())
+        });
         let mut opts = if let Some(prog) = req.program {
             ExecOptions::new(prog, req.args)
         } else if let Some(cmd) = req.cmd {
@@ -1355,9 +1697,11 @@ fn cmd_serve(vm_args: CommonVmArgs) -> Result<i32> {
                 exit_code: None,
                 signal: None,
                 error: Some(
-                    "request must include 'cmd', 'program', 'procs', 'diff', 'discard', 'commit', 'snapshot', 'restore', 'approve', 'pause', 'resume', 'pending', or 'shutdown'"
+                    "request must include 'cmd', 'program', 'procs', 'diff', 'discard', 'commit', 'snapshot', 'restore', 'checkpoint', 'rewind', 'timeline', 'timeline_prune', 'diff_ram', 'approve', 'pause', 'resume', 'pending', or 'shutdown'"
                         .into(),
                 ),
+                checkpoint_step: None,
+                ram_bytes: None,
             };
             write_json_line(&out, &resp)?;
             continue;
@@ -1379,6 +1723,8 @@ fn cmd_serve(vm_args: CommonVmArgs) -> Result<i32> {
                 error: Some(format!(
                     "too many concurrent exec requests (limit {MAX_SERVE_WORKERS})"
                 )),
+                checkpoint_step: None,
+                ram_bytes: None,
             };
             write_json_line(&out, &resp)?;
             continue;
@@ -1386,19 +1732,63 @@ fn cmd_serve(vm_args: CommonVmArgs) -> Result<i32> {
 
         let vm_w = vm.clone();
         let out_w = out.clone();
+        let tl_w = timeline.clone();
+        let gen_w = vm_gen.clone();
+        let my_gen = vm_gen.load(Ordering::Acquire);
         let req_id = req.id;
         let handle = std::thread::Builder::new()
             .name("serve-exec".into())
             .spawn(move || {
+                let t0 = Instant::now();
                 let resp = match vm_w.exec(&opts) {
-                    Ok(r) => ServeResponse {
-                        id: req_id,
-                        stdout: Some(r.stdout_lossy()),
-                        stderr: Some(r.stderr_lossy()),
-                        exit_code: r.exit_code,
-                        signal: r.signal,
-                        error: None,
-                    },
+                    Ok(r) => {
+                        let duration_ms = t0.elapsed().as_millis() as u64;
+                        let stdout = r.stdout_lossy();
+                        let stderr = r.stderr_lossy();
+                        let mut checkpoint_step = None;
+                        let mut ram_bytes = None;
+                        if let Some(ref tl) = tl_w
+                            && gen_w.load(Ordering::Acquire) == my_gen
+                        {
+                            let mut rec = tl.lock().unwrap();
+                            let label = cmd_desc.as_deref().unwrap_or("exec").to_string();
+                            let meta = StepMeta {
+                                kind: "exec".into(),
+                                label,
+                                cmd: cmd_desc.clone(),
+                                exit_code: r.exit_code,
+                                signal: r.signal,
+                                duration_ms,
+                                stdout: stdout.clone(),
+                                stderr: stderr.clone(),
+                                capture_ram: true,
+                            };
+                            match rec.record_step(&vm_w, meta.clone()) {
+                                Ok(st) => {
+                                    checkpoint_step = Some(st.step);
+                                    ram_bytes = Some(st.ram_bytes);
+                                }
+                                Err(_) => {
+                                    let mut fallback = meta;
+                                    fallback.capture_ram = false;
+                                    if let Ok(st) = rec.record_step(&vm_w, fallback) {
+                                        checkpoint_step = Some(st.step);
+                                        ram_bytes = Some(0);
+                                    }
+                                }
+                            }
+                        }
+                        ServeResponse {
+                            id: req_id,
+                            stdout: Some(stdout),
+                            stderr: Some(stderr),
+                            exit_code: r.exit_code,
+                            signal: r.signal,
+                            error: None,
+                            checkpoint_step,
+                            ram_bytes,
+                        }
+                    }
                     Err(e) => ServeResponse {
                         id: req_id,
                         stdout: None,
@@ -1406,6 +1796,8 @@ fn cmd_serve(vm_args: CommonVmArgs) -> Result<i32> {
                         exit_code: None,
                         signal: None,
                         error: Some(format!("{e:#}")),
+                        checkpoint_step: None,
+                        ram_bytes: None,
                     },
                 };
                 let _ = write_json_line(&out_w, &resp);
@@ -2387,6 +2779,192 @@ fn cmd_audit_pkg(
     Ok(status)
 }
 
+fn cmd_replay(dir: PathBuf, action: ReplayAction) -> Result<i32> {
+    let mut rec = TimelineRecorder::open(TimelineConfig::new(&dir))?;
+    match action {
+        ReplayAction::List => {
+            let stats = rec.stats();
+            println!(
+                "{:<6} {:<8} {:<8} {:<6} {:<10} LABEL",
+                "STEP", "PARENT", "KIND", "EXIT", "RAM"
+            );
+            for s in rec.steps() {
+                let parent = s
+                    .parent_step
+                    .map(|p| format!("#{p}"))
+                    .unwrap_or_else(|| "-".into());
+                let exit = s
+                    .exit_code
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "-".into());
+                let ram = if s.ram_file.is_some() {
+                    format!("{:.2} MiB", s.ram_bytes as f64 / (1024.0 * 1024.0))
+                } else if s.ram_pruned {
+                    "pruned".into()
+                } else {
+                    "-".into()
+                };
+                println!(
+                    "#{:<5} {:<8} {:<8} {:<6} {:<10} {}",
+                    s.step, parent, s.kind, exit, ram, s.label
+                );
+            }
+            println!(
+                "\nSteps: {} | Live RAM blobs: {} ({:.2} MiB / {:.2} MiB budget) | Pruned: {}",
+                stats.steps_count,
+                stats.ram_blobs,
+                stats.total_ram_bytes as f64 / (1024.0 * 1024.0),
+                stats.max_bytes as f64 / (1024.0 * 1024.0),
+                stats.pruned_blobs
+            );
+            Ok(0)
+        }
+        ReplayAction::Inspect { step, json } => {
+            let Some(st) = rec.get_step(step) else {
+                bail!("timeline step #{step} not found");
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(st)?);
+            } else {
+                println!("Step #{} ({})", st.step, st.kind);
+                if let Some(p) = st.parent_step {
+                    println!("  Parent: #{p}");
+                }
+                println!("  Label:  {}", st.label);
+                if let Some(ref c) = st.cmd {
+                    println!("  Cmd:    {c}");
+                }
+                if let Some(code) = st.exit_code {
+                    println!("  Exit:   {code} ({} ms)", st.duration_ms);
+                }
+                println!("  Procs:  {}", st.procs_count);
+                if let Some(ref f) = st.ram_file {
+                    println!(
+                        "  RAM:    {f} ({:.2} MiB)",
+                        st.ram_bytes as f64 / (1024.0 * 1024.0)
+                    );
+                } else if st.ram_pruned {
+                    println!("  RAM:    pruned");
+                }
+                if !st.workspace_changes.is_empty() {
+                    println!("  Files:  {}", st.workspace_changes.join(", "));
+                }
+                if !st.stdout_preview.is_empty() {
+                    println!("  Stdout:\n{}", st.stdout_preview);
+                }
+                if !st.stderr_preview.is_empty() {
+                    println!("  Stderr:\n{}", st.stderr_preview);
+                }
+            }
+            Ok(0)
+        }
+        ReplayAction::Fork { step, vm, cmd } => {
+            let path = rec.ram_snapshot_path(step)?;
+            let local_cfg = vm.to_vm_config()?;
+            let snap = RamSnapshot::load_with_config(&path, &local_cfg)?;
+            let mut opts = RestoreOptions::new()
+                .net(local_cfg.net.clone())
+                .monitor(local_cfg.monitor.clone())
+                .mounts(local_cfg.mounts.clone())
+                .offline(local_cfg.offline);
+            if let Some(t) = local_cfg.vm_timeout {
+                opts = opts.vm_timeout(t);
+            }
+            let restored = snap.restore_with_options(opts)?;
+            drop(snap);
+            if cmd.is_empty() {
+                let (cols, rows) = terminal_size();
+                #[cfg(any(unix, windows))]
+                let _raw = RawModeGuard::enter();
+                let code = restored.interactive_pty(cols, rows, None, None, None, &[])?;
+                restored.shutdown();
+                Ok(code)
+            } else {
+                let res = restored.exec(&ExecOptions::new(&cmd[0], &cmd[1..]))?;
+                io::stdout().write_all(&res.stdout)?;
+                io::stderr().write_all(&res.stderr)?;
+                restored.shutdown();
+                Ok(res
+                    .exit_code
+                    .unwrap_or_else(|| res.signal.map(|s| 128 + s).unwrap_or(1)))
+            }
+        }
+        ReplayAction::Prune { keep } => {
+            let (deleted, freed) = rec.prune_all_blobs(keep)?;
+            println!(
+                "Pruned {deleted} snapshot(s), freed {:.2} MiB.",
+                freed as f64 / (1024.0 * 1024.0)
+            );
+            Ok(0)
+        }
+        ReplayAction::DiffRam {
+            step_a,
+            step_b,
+            json,
+        } => {
+            let path_a = rec.ram_snapshot_path(step_a)?;
+            let path_b = rec.ram_snapshot_path(step_b)?;
+            let report = unkernel_rs::diff_ram_files(&path_a, &path_b)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "RAM Diff #{} -> #{} ({} ms, {} MiB guest RAM)",
+                    step_a,
+                    step_b,
+                    report.elapsed_ms,
+                    report.memory_bytes / (1024 * 1024)
+                );
+                println!(
+                    "Pages (4 KiB): {} -> {} | added={} removed={} modified={} | dirty={} ({} KiB)",
+                    report.pages.pages_before,
+                    report.pages.pages_after,
+                    report.pages.added_pages,
+                    report.pages.removed_pages,
+                    report.pages.modified_pages,
+                    report.pages.dirty_pages,
+                    report.pages.dirty_kib
+                );
+                println!(
+                    "Processes: {} -> {} | new={} exited={}",
+                    report.processes_before,
+                    report.processes_after,
+                    report.new_processes.len(),
+                    report.exited_processes.len()
+                );
+                if !report.new_processes.is_empty() {
+                    println!("\nNew processes:");
+                    for p in &report.new_processes {
+                        println!(
+                            "  PID {:<5} TGID {:<5} PPID {:<5} {}",
+                            p.pid, p.tgid, p.ppid, p.comm
+                        );
+                    }
+                }
+                if !report.exited_processes.is_empty() {
+                    println!("\nExited processes:");
+                    for p in &report.exited_processes {
+                        println!(
+                            "  PID {:<5} TGID {:<5} PPID {:<5} {}",
+                            p.pid, p.tgid, p.ppid, p.comm
+                        );
+                    }
+                }
+                if !report.artifacts.is_empty() {
+                    println!("\nArtifacts ({}):", report.artifacts.len());
+                    for a in &report.artifacts {
+                        println!(
+                            "  [{}] @ {} (page {}): {}",
+                            a.kind, a.phys_addr, a.page_index, a.preview
+                        );
+                    }
+                }
+            }
+            Ok(0)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2491,6 +3069,53 @@ mod tests {
         match read_bounded_line(&mut reader, 32).unwrap() {
             BoundedLine::Line(l) => assert_eq!(l.trim(), "{\"shutdown\":true}"),
             _ => panic!("expected subsequent line"),
+        }
+    }
+
+    #[test]
+    fn parses_replay_diff_ram_and_serve_timeline_flags() {
+        let cli = Cli::parse_from([
+            "unkernel-rs",
+            "replay",
+            "/tmp/tl",
+            "diff-ram",
+            "0",
+            "1",
+            "--json",
+        ]);
+        match cli.command {
+            Commands::Replay {
+                dir,
+                action:
+                    ReplayAction::DiffRam {
+                        step_a,
+                        step_b,
+                        json,
+                    },
+            } => {
+                assert_eq!(dir, PathBuf::from("/tmp/tl"));
+                assert_eq!((step_a, step_b, json), (0, 1, true));
+            }
+            _ => panic!("expected Replay DiffRam"),
+        }
+
+        let cli2 = Cli::parse_from([
+            "unkernel-rs",
+            "serve",
+            "--timeline",
+            "/tmp/tl",
+            "--timeline-max-steps",
+            "5",
+            "--timeline-max-mb",
+            "32",
+        ]);
+        match cli2.command {
+            Commands::Serve { vm } => {
+                assert_eq!(vm.timeline, Some(PathBuf::from("/tmp/tl")));
+                assert_eq!(vm.timeline_max_steps, 5);
+                assert_eq!(vm.timeline_max_mb, 32);
+            }
+            _ => panic!("expected Serve"),
         }
     }
 }

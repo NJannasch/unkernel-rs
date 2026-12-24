@@ -11,9 +11,12 @@ use std::time::Duration;
 use unkernel_rs::{
     ApprovalDecision, ApprovalRequest, AuditEvent, BootTimings as RsBootTimings,
     DEFAULT_UNKERNEL_VERSION, ExecOptions, ExecResult as RsExecResult, MonitorConfig, MountSpec,
-    NetConfig, PortForward, ProcInfo as RsProcInfo, RamSnapshot as RsRamSnapshot, Vm as RsVm,
-    VmConfig, VmPool as RsVmPool, VmSnapshot as RsVmSnapshot, VsockStream as RsVsockStream,
-    WorkspaceDiff as RsWorkspaceDiff, default_cache_dir as rs_default_cache_dir, open_audit_file,
+    NetConfig, PortForward, ProcInfo as RsProcInfo, RamSnapshot as RsRamSnapshot,
+    StepMeta as RsStepMeta, TimelineConfig as RsTimelineConfig,
+    TimelineRecorder as RsTimelineRecorder, Vm as RsVm, VmConfig, VmPool as RsVmPool,
+    VmSnapshot as RsVmSnapshot, VsockStream as RsVsockStream, WorkspaceDiff as RsWorkspaceDiff,
+    default_cache_dir as rs_default_cache_dir, diff_ram_files as rs_diff_ram_files,
+    diff_ram_snapshots as rs_diff_ram_snapshots, open_audit_file,
 };
 
 fn to_py_err(e: impl std::fmt::Display) -> PyErr {
@@ -1516,12 +1519,184 @@ impl PyRamSnapshot {
         })
     }
 
+    /// Deterministically diff this snapshot against a later `RamSnapshot` offline.
+    fn diff(&self, py: Python<'_>, after: &PyRamSnapshot) -> PyResult<Py<PyAny>> {
+        let before_snap = self.inner.clone();
+        let after_snap = after.inner.clone();
+        let json = py.detach(move || {
+            let report = rs_diff_ram_snapshots(&before_snap, &after_snap).map_err(to_py_err)?;
+            serde_json::to_string(&report).map_err(to_py_err)
+        })?;
+        json_str_to_py(py, &json)
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "RamSnapshot(memory_bytes={}, saved_bytes={})",
             self.inner.memory_bytes,
             self.inner.saved_bytes()
         )
+    }
+}
+
+/// Load two `.ukram` live-RAM snapshots from disk and return their structured diff report dict.
+#[pyfunction]
+fn diff_ram_files(py: Python<'_>, path_a: PathBuf, path_b: PathBuf) -> PyResult<Py<PyAny>> {
+    let json = py.detach(move || {
+        let report = rs_diff_ram_files(&path_a, &path_b).map_err(to_py_err)?;
+        serde_json::to_string(&report).map_err(to_py_err)
+    })?;
+    json_str_to_py(py, &json)
+}
+
+/// Disk-backed bounded live-RAM timeline recorder for forensic time-travel & offline RAM diffing.
+#[pyclass(name = "TimelineRecorder")]
+pub struct PyTimelineRecorder {
+    inner: Mutex<RsTimelineRecorder>,
+}
+
+#[pymethods]
+impl PyTimelineRecorder {
+    #[new]
+    #[pyo3(signature = (dir, *, max_steps=10, max_bytes=67_108_864, max_metadata_entries=500))]
+    fn new(
+        dir: PathBuf,
+        max_steps: usize,
+        max_bytes: u64,
+        max_metadata_entries: usize,
+    ) -> PyResult<Self> {
+        let mut cfg = RsTimelineConfig::new(dir);
+        cfg.max_steps = max_steps;
+        cfg.max_bytes = max_bytes;
+        cfg.max_metadata_entries = max_metadata_entries;
+        let rec = RsTimelineRecorder::open(cfg).map_err(to_py_err)?;
+        Ok(Self {
+            inner: Mutex::new(rec),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        vm,
+        *,
+        kind="manual",
+        label="",
+        cmd=None,
+        exit_code=None,
+        duration_ms=0,
+        stdout="",
+        stderr="",
+        capture_ram=true,
+    ))]
+    fn record_step(
+        &self,
+        py: Python<'_>,
+        vm: &PyVm,
+        kind: &str,
+        label: &str,
+        cmd: Option<String>,
+        exit_code: Option<i32>,
+        duration_ms: u64,
+        stdout: &str,
+        stderr: &str,
+        capture_ram: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let vm_arc = vm
+            .inner
+            .lock()
+            .unwrap()
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| PyRuntimeError::new_err("VM has been shut down"))?;
+        let meta = RsStepMeta {
+            kind: kind.to_string(),
+            label: label.to_string(),
+            cmd,
+            exit_code,
+            signal: None,
+            duration_ms,
+            stdout: stdout.to_string(),
+            stderr: stderr.to_string(),
+            capture_ram,
+        };
+        let json = py.detach(move || {
+            let mut rec = self.inner.lock().unwrap();
+            let st = rec.record_step(&vm_arc, meta).map_err(to_py_err)?;
+            serde_json::to_string(&st).map_err(to_py_err)
+        })?;
+        json_str_to_py(py, &json)
+    }
+
+    fn record_rewind(
+        &self,
+        py: Python<'_>,
+        target_step: u64,
+        restore_ms: u64,
+    ) -> PyResult<Py<PyAny>> {
+        let json = {
+            let mut rec = self.inner.lock().unwrap();
+            let st = rec
+                .record_rewind(target_step, restore_ms)
+                .map_err(to_py_err)?;
+            serde_json::to_string(&st).map_err(to_py_err)?
+        };
+        json_str_to_py(py, &json)
+    }
+
+    fn steps(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let json = {
+            let rec = self.inner.lock().unwrap();
+            serde_json::to_string(rec.steps()).map_err(to_py_err)?
+        };
+        json_str_to_py(py, &json)
+    }
+
+    fn get_step(&self, py: Python<'_>, step: u64) -> PyResult<Option<Py<PyAny>>> {
+        let json = {
+            let rec = self.inner.lock().unwrap();
+            match rec.get_step(step) {
+                Some(st) => Some(serde_json::to_string(st).map_err(to_py_err)?),
+                None => None,
+            }
+        };
+        match json {
+            Some(s) => Ok(Some(json_str_to_py(py, &s)?)),
+            None => Ok(None),
+        }
+    }
+
+    fn stats(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let json = {
+            let rec = self.inner.lock().unwrap();
+            serde_json::to_string(&rec.stats()).map_err(to_py_err)?
+        };
+        json_str_to_py(py, &json)
+    }
+
+    fn ram_snapshot_path(&self, step: u64) -> PyResult<String> {
+        let rec = self.inner.lock().unwrap();
+        let p = rec.ram_snapshot_path(step).map_err(to_py_err)?;
+        Ok(p.to_string_lossy().into_owned())
+    }
+
+    #[pyo3(signature = (keep_newest=0))]
+    fn prune(&self, keep_newest: usize) -> PyResult<(usize, u64)> {
+        let mut rec = self.inner.lock().unwrap();
+        rec.prune_all_blobs(keep_newest).map_err(to_py_err)
+    }
+
+    fn diff_ram(&self, py: Python<'_>, step_a: u64, step_b: u64) -> PyResult<Py<PyAny>> {
+        let (path_a, path_b) = {
+            let rec = self.inner.lock().unwrap();
+            let pa = rec.ram_snapshot_path(step_a).map_err(to_py_err)?;
+            let pb = rec.ram_snapshot_path(step_b).map_err(to_py_err)?;
+            (pa, pb)
+        };
+        let json = py.detach(move || {
+            let report = rs_diff_ram_files(&path_a, &path_b).map_err(to_py_err)?;
+            serde_json::to_string(&report).map_err(to_py_err)
+        })?;
+        json_str_to_py(py, &json)
     }
 }
 
@@ -1608,10 +1783,12 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("DEFAULT_UNKERNEL_VERSION", DEFAULT_UNKERNEL_VERSION)?;
     m.add_function(wrap_pyfunction!(default_cache_dir, m)?)?;
     m.add_function(wrap_pyfunction!(run_mcp_stdio, m)?)?;
+    m.add_function(wrap_pyfunction!(diff_ram_files, m)?)?;
     m.add_class::<PyVm>()?;
     m.add_class::<PyVmPool>()?;
     m.add_class::<PyVmSnapshot>()?;
     m.add_class::<PyRamSnapshot>()?;
+    m.add_class::<PyTimelineRecorder>()?;
     m.add_class::<PyVsockStream>()?;
     m.add_class::<PyExecResult>()?;
     m.add_class::<PyWorkspaceDiff>()?;

@@ -10,12 +10,14 @@ from unkernel_rs._native import (
     ExecResult,
     ProcInfo,
     RamSnapshot,
+    TimelineRecorder,
     Vm,
     VmPool,
     VmSnapshot,
     VsockStream,
     WorkspaceDiff,
     default_cache_dir,
+    diff_ram_files,
     run_mcp_stdio,
 )
 
@@ -25,11 +27,13 @@ __all__ = [
     "ExecResult",
     "ProcInfo",
     "RamSnapshot",
+    "TimelineRecorder",
     "Vm",
     "VmPool",
     "VmSnapshot",
     "VsockStream",
     "WorkspaceDiff",
     "default_cache_dir",
+    "diff_ram_files",
     "run_mcp_stdio",
 ]

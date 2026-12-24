@@ -2,6 +2,19 @@
 
 Notable changes to `unkernel-rs`. Full commit history and compare links are available on [GitHub Releases](https://github.com/NJannasch/unkernel-rs/releases).
 
+## [v0.15.0] - 2026-12-24
+
+**Time-travel debugging & offline RAM forensics for sandboxed Linux VMs — diff live memory without booting a VM or needing KVM.**
+
+- **Bounded live-RAM timelines (`--timeline` / `replay`):** Capture rolling `.ukram` checkpoints with automatic `max_steps` / `max_bytes` budgets, rewind or fork any step in milliseconds, and drive timelines over `serve` NDJSON (`checkpoint`, `rewind`, `timeline`, `timeline_prune`, `diff_ram`).
+- **Deterministic 4 KiB RAM diffing (`replay diff-ram`):** Compare any two `.ukram` snapshots offline for dirty page stats, VMI process births/exits, and priority-ranked forensic artifacts (novel ELFs, scripts, env secrets, JSON configs, high-entropy pages, URLs).
+- **MCP & Python bindings + hardening:** Added `vm_ram_snapshot` / `vm_diff_ram` MCP tools, Python `TimelineRecorder` / `RamSnapshot.diff()` / `diff_ram_files()`, symlink rejection on timeline loads/prunes, `0600` snapshot permissions, and 16-vCPU offline diff support.
+
+```bash
+unkernel-rs serve --timeline ./tl --timeline-max-steps 10 --timeline-max-mb 64
+unkernel-rs replay ./tl diff-ram 0 1 --json
+```
+
 ## [v0.14.0] - 2026-12-23
 
 - **Host-side secret injection & response scrubbing (`--secret`):** Pass `[NAME=]ENV_VAR@host[,host2]` so the guest only sees a random `UK_SECRET_*` placeholder. Real secrets are injected on the host into allowed HTTPS request headers (including `Authorization: Basic` for `git push`), blocked on plaintext HTTP / disallowed hosts / URLs / bodies, and scrubbed length-preservingly from upstream responses.

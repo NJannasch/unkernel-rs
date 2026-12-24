@@ -102,6 +102,10 @@ unkernel-rs exec --sinkhole --time-warp --audit-file audit.jsonl -- "curl -sk -X
 
 # Detonate & score an untrusted npm/pip package (exits 2 on suspicious behavior)
 unkernel-rs audit-pkg --ecosystem npm lodash --json
+
+# Record a live-RAM timeline and diff two checkpoints offline (pages, processes, artifacts)
+unkernel-rs serve --timeline ./tl --timeline-max-steps 10 --timeline-max-mb 64
+unkernel-rs replay ./tl diff-ram 0 1 --json
 ```
 
 **Sandbox any third-party MCP server (`wrap-mcp`)** or expose a sandboxed Linux VM as an MCP server (`mcp`) in Claude Desktop, Claude Code, Cursor, Antigravity, or OpenCode:

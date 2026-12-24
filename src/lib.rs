@@ -15,9 +15,11 @@ pub mod mcp;
 pub mod monitor;
 pub mod net;
 pub mod oci;
+pub mod ram_diff;
 pub mod sandbox;
 mod snapshot;
 pub mod switch;
+pub mod timeline;
 pub mod tls_inspect;
 pub mod vmi;
 pub mod vsock;
@@ -42,8 +44,12 @@ pub use monitor::{
 pub use net::{
     NetConfig, NetDevice, NetDeviceFactory, PortForward, SecretBinding, parse_secret_spec,
 };
+pub use ram_diff::{
+    DirtyArtifact, RamDiffReport, RamPageStats, diff_ram_files, diff_ram_snapshots,
+};
 pub use sandbox::{SandboxPathGrant, SandboxStatus, peak_rss_mib};
 pub use switch::{MacTableEntry, SwitchAttachment, SwitchPort, SwitchPortStats, VirtualSwitch};
+pub use timeline::{StepMeta, TimelineConfig, TimelineRecorder, TimelineStats, TimelineStep};
 pub use tls_inspect::{MitmCa, VmiTlsContext};
 pub use vmi::{ProcInfo, TaskStructOffsets, VmiTracker};
 pub use vsock::{VsockListener, VsockStream};

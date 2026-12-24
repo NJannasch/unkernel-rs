@@ -753,6 +753,29 @@ impl RamSnapshot {
         self.pages.iter().map(|(_, b)| b.len()).sum()
     }
 
+    /// Auto-calibrated Linux `struct task_struct` offsets recorded when this snapshot was taken.
+    pub fn vmi_offsets(&self) -> Option<TaskStructOffsets> {
+        self.vmi_offsets
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_runs_for_test(memory_bytes: usize, pages: Vec<(u64, Vec<u8>)>) -> Self {
+        Self {
+            base_config: VmConfig::default(),
+            data_disk_identity: None,
+            vmi_offsets: None,
+            memory_bytes,
+            monotonic_ns: 0,
+            vsock_init: None,
+            pages,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn empty_for_test(memory_bytes: usize) -> Self {
+        Self::from_runs_for_test(memory_bytes, Vec::new())
+    }
+
     /// Restore a live Linux VM from this RAM checkpoint via `kw_resume` (skips kernel boot).
     ///
     /// Same as [`RamSnapshot::restore_with_options`] with only `net` and `monitor` set.
