@@ -1,0 +1,12 @@
+# pkgjail.yaml — local & CI sandbox policy for unkernel-rs
+# Cargo preset already allows crates.io, static.crates.io, index.crates.io,
+# ~/.cargo/registry, ~/.cargo/git, and ~/.rustup (RO).
+allow_ro:
+  - /etc/gitconfig
+  - ~/.gitconfig
+  - ~/.config/git
+
+pass_env:
+  - CARGO_TERM_COLOR
+  - RUSTFLAGS
+  - CARGO_INCREMENTAL
