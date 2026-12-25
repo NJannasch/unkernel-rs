@@ -28,7 +28,7 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Fetch crates (sandboxed with pkgjail)
-        uses: NJannasch/pkgjail@3bd8c90c2ff5a4e442e27dcb86d269302d5ecd5d # v0.2.0
+        uses: NJannasch/pkgjail@d2ecf599381eda2b4ec67fae5cc6520005b8a0fa # v0.3.0
         with:
           args: "-v"
           run: cargo fetch --locked
@@ -47,7 +47,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Fetch crates (sandboxed with pkgjail)
-        uses: NJannasch/pkgjail@3bd8c90c2ff5a4e442e27dcb86d269302d5ecd5d # v0.2.0
+        uses: NJannasch/pkgjail@d2ecf599381eda2b4ec67fae5cc6520005b8a0fa # v0.3.0
         with:
           args: "-v"
           run: cargo fetch --locked
