@@ -43,6 +43,8 @@ with unkernel_rs.Vm(net=True, port_forwards=["127.0.0.1:2222:22"]) as vm:
     input("SSH ready on 127.0.0.1:2222 — press Enter to stop...")
 ```
 
+- **AI Agent Counterfactual Branching:** [`examples/agent_cow_fork.py`](https://github.com/NJannasch/unkernel-rs/blob/main/bindings/python/examples/agent_cow_fork.py) (`vm.fork()` + `:cow` + `workspace_diff_unified()` + commit winning branch).
+- **Drop-in LLM Tool-Calling Sandbox:** [`examples/tool_use_sandbox.py`](https://github.com/NJannasch/unkernel-rs/blob/main/bindings/python/examples/tool_use_sandbox.py) (warm `RamSnapshot` reuse + `--sinkhole` for OpenAI / Anthropic / PydanticAI / LangGraph).
 - **SSH example:** [`examples/ssh_into_vm.py`](https://github.com/NJannasch/unkernel-rs/blob/main/bindings/python/examples/ssh_into_vm.py) (automatic ED25519 key setup, ~345 ms SSH round-trip, ~33 ms HTTP round-trip).
 - **Remote Desktop (VNC) example:** [`examples/desktop_vnc.py`](https://github.com/NJannasch/unkernel-rs/blob/main/bindings/python/examples/desktop_vnc.py) (Xvfb + Fluxbox + `xterm` + `x11vnc` on `vnc://127.0.0.1:5900`, persisted on a 4 GiB sparse `ext4` disk so subsequent boots take ~3–5s).
 

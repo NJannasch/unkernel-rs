@@ -143,13 +143,34 @@ unkernel-rs replay ./tl diff-ram 0 1 --json
 }
 ```
 
+**For Coding Agents (`SKILL.md` & `llms.txt`):** Drop [`llms.txt`](llms.txt) into agent context or install the repo skill (`skills/unkernel-rs/SKILL.md` via `npx skills add NJannasch/unkernel-rs`) for deterministic `doctor --json`, `:cow`, `vm.fork()`, `--from`, and `wrap-mcp` workflows. See [`bindings/python/examples/agent_cow_fork.py`](bindings/python/examples/agent_cow_fork.py) and [`bindings/python/examples/tool_use_sandbox.py`](bindings/python/examples/tool_use_sandbox.py) for drop-in Python AI-agent recipes.
+
 ---
 
-## Honest Tradeoffs
+## When to Use `unkernel-rs` vs. Alternatives
 
-- **Where it shines:** Unprivileged, zero-KVM, zero-Docker, cross-OS Linux sandboxing inside nested VMs, CI runners, Kubernetes pods, or developer laptops for AI agent tools, MCP servers, untrusted scripts, and security labs.
-- **Where other tools win:** Guest userspace runs via emulated `aarch64` + Cranelift JIT. Heavy `cargo build`, `webpack`, or video encoding jobs belong on `/dev/kvm` microVMs (`Firecracker`, `libkrun`) or native OS sandboxing (`nono` / Landlock).
-- **Upstream ABI & scope:** Pinned and SHA-256-verified to `unkernel v0.3.0-261130-3ef745b` (Alpine 3.24.4 / Linux 7.3.4+). Headless by design (no GPU/audio/evdev; use `port_forwards` + Xvfb/x11vnc if you want a remote desktop).
+| Criterion | Docker / Podman | Firecracker / KVM | Pyodide | Landlock / `bwrap` | **`unkernel-rs`** |
+| --- | --- | --- | --- | --- | --- |
+| Needs `/dev/kvm`, daemon, or root? | Daemon (+ root or rootless setup) | `/dev/kvm` (Linux only) | None | Linux kernel only | **None** (single binary / `pip` wheel) |
+| Runs on Linux, macOS, and Windows? | Via VM on macOS/Win | Linux only | Browser / Node | Linux only | **Yes** (native Wasmtime) |
+| Real Linux binaries, `sh`, OCI images? | Yes | Yes | Python/Wasm only | Host OS binaries | **Yes** (Linux 7.x + `aarch64` / OCI) |
+| Live-RAM `fork()` / snapshot restore | Experimental (CRIU) | ~5–15 ms | N/A | N/A | **~40 ms** (`vm.fork()`, `.ukram`, `KWSNAP1`) |
+| Built-in `:cow` diff + host-side `--secret` | Manual | Manual | Virtual FS | No | **Built-in** (unified patches + scrubbing) |
+| Heavy native CPU builds (`cargo build`) | **Fast (native)** | **Fast (native)** | N/A | **Fast (native)** | Slow (emulated `aarch64` + JIT) |
+
+- **Where `unkernel-rs` shines:** Unprivileged, zero-KVM, zero-Docker, cross-OS Linux sandboxing inside nested VMs, CI runners, Kubernetes pods, or laptops for AI agent tools, MCP servers, untrusted scripts, network chaos tests, and security labs.
+- **Where other tools win:** Heavy `cargo build`, `webpack`, GPU, or video encoding jobs belong on `/dev/kvm` microVMs (`Firecracker`, `libkrun`) or native OS sandboxing (`pkgjail` / `nono` / Landlock).
+- **Upstream ABI & scope:** Pinned and SHA-256-verified to `unkernel v0.3.0-261130-3ef745b` (Alpine 3.24.4 / Linux 7.3.4+). Headless by design (use `port_forwards` + Xvfb/x11vnc if you want a remote desktop).
+
+---
+
+## Built with `unkernel-rs`
+
+- **[`cargo-unkernel`](https://github.com/conao3/cargo-unkernel)** — Run `aarch64` Linux `cargo test` binaries inside a real Linux 7.x kernel with zero Docker or KVM (~20–30 ms per test binary via a warm session).
+- **[`cloaksh`](https://github.com/conao3/rust-cloaksh)** — Hybrid POSIX shell for AI agents combining `:cow` workspaces, snapshot undo/fork, and `AF_VSOCK` host-bridged CLIs so secrets never enter guest RAM.
+- **[`wirebench`](https://github.com/conao3/rust-wirebench)** — Test unmodified Rust network binaries across real Linux micro-VMs with programmable L2 fault injection inside `cargo test` using `VirtualSwitch`.
+- **[`unkernel-nixos`](https://github.com/totto2727-org/unkernel-nixos)** — Minimal NixOS (`aarch64-linux`, `systemd` and `kw-init`) EROFS distro images built for `unkernel` and `unkernel-rs`.
+- **[`nautra`](https://github.com/nautrahq/nautra) / [`nautra-linux`](https://github.com/nautrahq/nautra-linux)** — Capability-based Wasm container engine whose Linux image backend started on `unkernel-rs 0.11.3`.
 
 ---
 

@@ -1,0 +1,52 @@
+---
+name: unkernel-rs
+description: Run untrusted Linux commands, AI-agent code execution, Copy-on-Write (:cow) draft edits, ~40 ms live-RAM vm.fork() branching, and sandboxed MCP servers using unkernel-rs (Linux 7.x on Wasmtime with zero Docker, zero KVM, and zero root). Use whenever executing untrusted scripts/packages, previewing file edits safely before committing, running Docker/OCI images without a daemon, or wrapping third-party MCP servers.
+---
+
+# Using `unkernel-rs` Safely and Effectively
+
+`unkernel-rs` boots a real Linux 7.x micro-VM inside Wasmtime across Linux, macOS, and Windows with **zero Docker, zero KVM, and zero root**.
+
+## 1. Check Readiness First
+
+Always verify host cache and sandbox availability with structured JSON output before running offline or CI workflows:
+
+```bash
+unkernel-rs doctor --json
+```
+
+If `ready_offline` is `false`, run `unkernel-rs fetch` once to download and SHA-256-verify the pinned kernel and Alpine rootfs.
+
+## 2. Default to Safe Draft-Mode (`:cow`) + Air-Gapped Execution
+
+Never mount host directories `:rw` unless explicitly required. Use `:cow` so every guest write stays in memory until reviewed via unified diff hunks and explicitly committed:
+
+```bash
+# Inspect staged edits as unified diff hunks without touching ./repo
+unkernel-rs exec --sandbox -m ./repo:/work:cow --show-diff -- sh -c 'python3 /work/fix.py'
+
+# Commit automatically only when the command succeeds (exit 0)
+unkernel-rs exec --sandbox -m ./repo:/work:cow --commit-cow -- sh -c 'python3 /work/fix.py && pytest /work'
+```
+
+Use `--json` on `exec` when parsing stdout, exit code, timings, `workspace_diffs`, and `workspace_patches` programmatically.
+
+## 3. Use Warm Checkpoints (`checkpoint` / `--from`) & `vm.fork()` for Fast Loops
+
+Cold boots take ~185–315 ms. When running multiple agent steps or candidate fixes against the same base environment:
+
+- **CLI:** Save once with `unkernel-rs checkpoint -o warm.ukram -- <setup>`, then restore in ~40 ms via `unkernel-rs exec --from warm.ukram -- <cmd>` (also supported on `serve`, `shell`, `wrap-mcp`, and `join --from warm.ukram --port 900`).
+- **Python:** Use `with vm.fork(mounts=["./repo:/work:cow"]) as branch:` to branch a running VM in one line (guest `/dev/urandom` is freshly reseeded per clone), inspect `branch.workspace_diff_unified("/work")`, and call `branch.commit_workspace("/work")` only on the winning branch.
+- **Cross-host interop:** Save `.kwsnap` (`--kwsnap` or `ram.save_kwsnap(...)`) when exchanging snapshots with Node `unkernel` or `wasmkernel`; `RamSnapshot.load()` and `--from` auto-detect `.ukram` and `KWSNAP1`.
+
+## 4. Network & Secret Hygiene
+
+- **Air-gapped by default:** Do not enable `--net` unless external access is needed.
+- **Domain allowlisting:** Use `--net --allow-host registry.npmjs.org` (enforces DNS + TLS SNI / HTTP `Host` matching and blocks LAN/SSRF).
+- **Never pass real API keys in guest `--env`:** Use `--secret GITHUB_TOKEN@api.github.com` so the guest only sees an opaque `UK_SECRET_*` placeholder while the host injects the real value strictly on allowed HTTPS hosts and scrubs it from responses.
+- **Untrusted URLs/malware:** Use `--sinkhole --time-warp --audit` to trap all HTTP/HTTPS locally with `200 OK` and zero egress.
+- **Third-party MCP servers:** Wrap `npx`/`uvx` servers with `unkernel-rs wrap-mcp --mount ./repo:/work:cow --allow-host <host> -- <cmd>`.
+
+## 5. When NOT to Use `unkernel-rs`
+
+Guest userspace executes `aarch64` binaries via Cranelift JIT. Do **not** use `unkernel-rs` for heavy native builds (large `cargo build`, webpack bundles, C++ compiles) or GPU compute — use native OS sandboxing (Landlock / `pkgjail`) or `/dev/kvm` microVMs for compute-heavy builds.
