@@ -819,7 +819,13 @@ pub fn prepare_artifacts_for_cpus(
     let parts = BundleParts::parse(&bundle_bytes)?;
     let (module, from_cwasm_cache) = load_or_compile(engine, &cwasm_path, cache_mode, || {
         let wasm = crate::kwpatch::ensure_mutable_globals_exported(&parts.smp_kernel()?)?;
-        let wasm = crate::kernel_wait::interruptible_kernel(&wasm)?;
+        let (wasm, stats) = crate::kernel_wait::interruptible_kernel(&wasm)?;
+        if smp && stats.atomic_fences == 0 {
+            eprintln!(
+                "[unkernel-rs] warning: SMP kernel contains 0 `atomic.fence` instructions (cpus={cpus}); \
+                 Binaryen `wasm-opt -O2` can strip memory barriers needed on weakly ordered hosts (e.g. arm64)"
+            );
+        }
         Module::new(engine, wasm)
     })?;
     if smp && module.get_export("kw_secondary_entry").is_none() {

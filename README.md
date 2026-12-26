@@ -26,7 +26,7 @@ cargo add unkernel-rs
 
 - **Draft-mode workspaces (`:cow`):** Mount host folders in an in-memory Copy-on-Write overlay — review diffs, commit the good edits, or discard everything.
 - **Run Docker Hub & OCI images without Docker (`--image`):** Pull and run any `linux/arm64` image (`alpine:3.21`, `ubuntu:24.04`, `python:3.13-alpine`, `node:22-alpine`) over HTTPS with zero Docker daemon — plus native `--distro alpine`, `debian`, and `freebsd`.
-- **Live-RAM checkpoints (`ram_snapshot`) & `< 1 ms` warm pools (`VmPool`):** Save a running VM's memory & `/tmp` state to a ~5 MB file and resume in ~40 ms, or keep pre-warmed branches ready for `< 1 ms` acquire.
+- **Live-RAM checkpoints (`ram_snapshot`), 1-line `vm.fork()`, & `< 1 ms` warm pools (`VmPool`):** Fork any running VM in one call (`vm.fork()`), save/restore live memory & `/tmp` state in ~40 ms, exchange **`KWSNAP1`** snapshots bidirectionally with upstream Node `unkernel` and `wasmkernel`, or keep pre-warmed branches ready for `< 1 ms` acquire.
 - **Parallel Linux workloads** can use 1–16 vCPUs. The default is one. Set `--cpus 4` in the CLI, `Vm(cpus=4)` in Python, or `VmConfig { cpus: 4, ..Default::default() }` in Rust. Live-RAM checkpoints restore the saved CPU count.
 - **Sandbox untrusted MCP servers (`wrap-mcp`):** Lock third-party `npx` / `uvx` stdio MCP servers inside an air-gapped or domain-allowlisted micro-VM.
 - **Freeze-on-Ask & native `--sinkhole`:** Pause the entire guest OS mid-command for approval, or trap all HTTP/HTTPS locally with `200 OK` and zero egress.
@@ -46,13 +46,18 @@ with unkernel_rs.Vm(mounts=["./repo:/work:cow"]) as vm:
     res = vm.shell("uname -a && echo hi > /work/out.txt")
     print(res.stdout_text, vm.workspace_diff("/work"))  # ./repo untouched until commit!
 
-# 2. Run a Docker Hub image without Docker, or save/restore live RAM in ~40 ms
+# 2. Fork a live running VM in 1 line (~40 ms), or save/load .ukram & upstream KWSNAP1
 with unkernel_rs.Vm(image="alpine:3.21") as vm:
     vm.shell("echo ready > /tmp/state.txt")
-    ram = vm.ram_snapshot()
-    ram.save("warm.ukram")  # ~5 MB compressed
 
-with unkernel_rs.RamSnapshot.load("warm.ukram").restore() as restored:
+    with vm.fork() as branch:  # independent live clone with identical RAM & /tmp
+        print(branch.shell("cat /tmp/state.txt").stdout_text)  # -> ready
+
+    ram = vm.ram_snapshot()
+    ram.save("warm.ukram")          # ~5 MB gzip (.ukram)
+    ram.save_kwsnap("warm.kwsnap")  # upstream Node unkernel / wasmkernel KWSNAP1
+
+with unkernel_rs.RamSnapshot.load("warm.kwsnap").restore() as restored:
     print(restored.shell("cat /tmp/state.txt").stdout_text)  # -> ready (~40 ms restore!)
 ```
 
@@ -71,7 +76,12 @@ fn main() -> wasmtime::Result<()> {
     let parent = Vm::boot(cfg)?;
     parent.exec(&ExecOptions::shell("echo ready > /workspace/setup.txt"))?;
 
-    // 2. Snapshot once, fork counterfactual branches (allow vs. deny), or warm a <1 ms VmPool
+    // 2. Fork the live running VM in one line (~40 ms), or save KWSNAP1 / .ukram checkpoints
+    let live_clone = parent.fork()?;
+    println!("{}", live_clone.exec(&ExecOptions::shell("uname -sr"))?.stdout_lossy());
+    parent.ram_snapshot()?.save_kwsnap("warm.kwsnap")?; // readable by Node unkernel & wasmkernel
+
+    // 3. Snapshot disk+workspace once, branch with custom policies, or warm a <1 ms VmPool
     let snap = parent.snapshot()?;
     let branch_deny = snap.boot_branch(None, Some(MonitorConfig {
         ask_sensitive_read: true,
@@ -318,9 +328,10 @@ Unit and live Linux VM integration tests cover `kwpatch` SHA-256 identity, `exec
 
 ---
 
-## Release Notes
+## Security & Release Notes
 
-See [CHANGELOG.md](CHANGELOG.md) and [GitHub Releases](https://github.com/NJannasch/unkernel-rs/releases).
+- Threat model, isolation rings, and vulnerability reporting: [SECURITY.md](SECURITY.md)
+- Release notes: [CHANGELOG.md](CHANGELOG.md) and [GitHub Releases](https://github.com/NJannasch/unkernel-rs/releases).
 
 ## Licensing
 

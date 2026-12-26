@@ -11,7 +11,7 @@ use std::time::Duration;
 use unkernel_rs::{
     ApprovalDecision, ApprovalRequest, AuditEvent, BootTimings as RsBootTimings,
     DEFAULT_UNKERNEL_VERSION, ExecOptions, ExecResult as RsExecResult, MonitorConfig, MountSpec,
-    NetConfig, PortForward, ProcInfo as RsProcInfo, RamSnapshot as RsRamSnapshot,
+    NetConfig, PortForward, ProcInfo as RsProcInfo, RamSnapshot as RsRamSnapshot, RestoreOptions,
     StepMeta as RsStepMeta, TimelineConfig as RsTimelineConfig,
     TimelineRecorder as RsTimelineRecorder, Vm as RsVm, VmConfig, VmPool as RsVmPool,
     VmSnapshot as RsVmSnapshot, VsockStream as RsVsockStream, WorkspaceDiff as RsWorkspaceDiff,
@@ -1183,6 +1183,31 @@ impl PyVm {
         Ok(PyRamSnapshot { inner: snap })
     }
 
+    /// Fork this running VM into an independent live clone via `ram_snapshot()` + `kw_resume`.
+    ///
+    /// Both the parent and returned child continue running independently with identical guest RAM,
+    /// `/tmp` / `tmpfs` state, and running processes (~40 ms).
+    #[pyo3(signature = (*, offline=None, vm_timeout_ms=None))]
+    fn fork(
+        &self,
+        py: Python<'_>,
+        offline: Option<bool>,
+        vm_timeout_ms: Option<u64>,
+    ) -> PyResult<PyVm> {
+        let mut opts = RestoreOptions::default();
+        if let Some(off) = offline {
+            opts = opts.offline(off);
+        }
+        if let Some(ms) = vm_timeout_ms {
+            opts = opts.vm_timeout(Duration::from_millis(ms));
+        }
+        let child =
+            py.detach(|| self.with_vm(|vm| vm.fork_with_options(opts).map_err(to_py_err)))?;
+        Ok(PyVm {
+            inner: Mutex::new(Some(Arc::new(child))),
+        })
+    }
+
     /// Connect directly to a guest loopback TCP port (`127.0.0.1:port`) through `kwtty` over
     /// `vsock` — works even when the VM is completely air-gapped (`net=False`).
     #[pyo3(signature = (port, *, timeout_ms=5000))]
@@ -1475,9 +1500,26 @@ impl PyRamSnapshot {
         self.inner.saved_bytes()
     }
 
+    #[getter]
+    fn cpus(&self) -> u32 {
+        self.inner.cpus()
+    }
+
+    #[getter]
+    fn kernel_fingerprint(&self) -> Option<String> {
+        self.inner.kernel_fingerprint().map(str::to_string)
+    }
+
     fn save(&self, py: Python<'_>, path: String) -> PyResult<()> {
         let snap = self.inner.clone();
         py.detach(move || snap.save(path)).map_err(to_py_err)
+    }
+
+    /// Save this live-RAM checkpoint in upstream `pithings/unkernel`'s `KWSNAP1` format
+    /// (directly interoperable with Node `unkernel` and `wasmkernel`).
+    fn save_kwsnap(&self, py: Python<'_>, path: String) -> PyResult<()> {
+        let snap = self.inner.clone();
+        py.detach(move || snap.save_kwsnap(path)).map_err(to_py_err)
     }
 
     #[staticmethod]

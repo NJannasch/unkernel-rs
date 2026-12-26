@@ -23,6 +23,11 @@ with unkernel_rs.Vm() as vm:
     res = vm.exec(["uname", "-a"])
     print(res.stdout_text)
     print(vm.active_processes())  # Level-3 SharedMemory VMI
+
+    # Fork the live running VM in 1 line (~40 ms), or save upstream KWSNAP1 / .ukram
+    with vm.fork() as branch:
+        print(branch.shell("hostname").stdout_text)
+    vm.ram_snapshot().save_kwsnap("warm.kwsnap")  # auto-detected by RamSnapshot.load()
 ```
 
 ### 2. Port Forwarding, SSH & Remote Desktop (VNC)

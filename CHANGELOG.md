@@ -2,6 +2,15 @@
 
 Notable changes to `unkernel-rs`. Full commit history and compare links are available on [GitHub Releases](https://github.com/NJannasch/unkernel-rs/releases).
 
+## [v0.16.0] - 2026-12-26
+
+**Bidirectional upstream `KWSNAP1` snapshot interoperability, 1-line `vm.fork()`, SMP `atomic.fence` verification, and formal `SECURITY.md`.**
+
+- **Bidirectional `KWSNAP1` snapshots (Node `unkernel` & `wasmkernel` interop):** Added `RamSnapshot::save_kwsnap()`, `to_kwsnap_bytes()`, and `from_kwsnap_bytes()` (Rust) plus `RamSnapshot.save_kwsnap()` (Python), capturing `linux_banner` kernel fingerprints and `devices.vsock` state. `RamSnapshot::load` / `load_with_config` and offline `diff_ram_files()` automatically detect raw and gzip-compressed `KWSNAP1` files alongside `.ukram` (`UKRM1`/`UKRM2`/`UKRM3`), and report an actionable message on zstd-compressed streams.
+- **1-line live `vm.fork()`:** Added `Vm::fork()` and `Vm::fork_with_options(RestoreOptions)` in Rust and `vm.fork(offline=..., vm_timeout_ms=...)` in Python to branch any running VM in ~40 ms while guarding against shared mutable `data_disk` corruption.
+- **SMP `atomic.fence` sanity check:** `kernel_wait` now counts `Instruction::AtomicFence` during its zero-overhead reencode pass and warns when compiling an SMP kernel (`cpus > 1`) with zero fences (catching upstream Binaryen `wasm-opt -O2` fence-stripping on weakly ordered hosts like `arm64`).
+- **Security & packaging polish:** Added `SECURITY.md` documenting the 3-ring threat model and vulnerability reporting, replaced the stub `LICENSE-APACHE` with the full Apache License 2.0 text so GitHub detects `MIT OR Apache-2.0`, and updated Python type stubs (`__init__.pyi`).
+
 ## [v0.15.0] - 2026-12-24
 
 **Time-travel debugging & offline RAM forensics for sandboxed Linux VMs — diff live memory without booting a VM or needing KVM.**

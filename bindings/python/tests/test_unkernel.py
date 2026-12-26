@@ -350,3 +350,24 @@ def test_snapshot_branch_preserves_parent_allow_hosts():
         and e.get("decision") == "deny_allowlist"
         for e in tls_events
     ), f"expected parent allow_hosts on vmi_tls-overridden branch, got: {tls_events}"
+
+
+def test_vm_fork_and_kwsnap_roundtrip(tmp_path):
+    with unkernel_rs.Vm(offline=True) as parent:
+        assert parent.shell("echo base-py > /tmp/state.txt").ok
+
+        with parent.fork() as child:
+            assert child.shell("cat /tmp/state.txt").stdout_text.strip() == "base-py"
+            assert child.shell("echo child-py > /tmp/state.txt").ok
+
+        assert parent.shell("cat /tmp/state.txt").stdout_text.strip() == "base-py"
+
+        kwsnap_path = tmp_path / "live.kwsnap"
+        snap = parent.ram_snapshot()
+        assert snap.cpus == 1
+        snap.save_kwsnap(str(kwsnap_path))
+
+    assert kwsnap_path.read_bytes().startswith(b"KWSNAP1\n")
+    reloaded = unkernel_rs.RamSnapshot.load(str(kwsnap_path))
+    with reloaded.restore() as restored:
+        assert restored.shell("cat /tmp/state.txt").stdout_text.strip() == "base-py"

@@ -12,10 +12,18 @@ use wasm_encoder::{
 use wasmparser::{FunctionBody, ImportSectionReader, Parser, TypeSectionReader};
 use wasmtime::Result;
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KernelWaitStats {
+    pub wait32_rewrites: usize,
+    pub wait64_rewrites: usize,
+    pub atomic_fences: usize,
+}
+
 #[derive(Default)]
 struct KernelWait {
     wait32_type: u32,
     wait64_type: u32,
+    stats: KernelWaitStats,
 }
 
 impl Reencode for KernelWait {
@@ -82,12 +90,18 @@ impl Reencode for KernelWait {
                 Instruction::MemoryAtomicWait32(arg) if arg.memory_index == 0 && arg.align <= 2 => {
                     // Keep the offset separate: Wasm effective-address addition
                     // traps on overflow, whereas an inserted i32.add would wrap.
+                    self.stats.wait32_rewrites += 1;
                     func.instruction(&Instruction::I64Const(arg.offset as i64));
                     func.instruction(&Instruction::Call(0));
                 }
                 Instruction::MemoryAtomicWait64(arg) if arg.memory_index == 0 && arg.align <= 3 => {
+                    self.stats.wait64_rewrites += 1;
                     func.instruction(&Instruction::I64Const(arg.offset as i64));
                     func.instruction(&Instruction::Call(1));
+                }
+                Instruction::AtomicFence => {
+                    self.stats.atomic_fences += 1;
+                    func.instruction(&Instruction::AtomicFence);
                 }
                 op => {
                     func.instruction(&op);
@@ -99,10 +113,11 @@ impl Reencode for KernelWait {
     }
 }
 
-pub(crate) fn interruptible_kernel(wasm: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn interruptible_kernel(wasm: &[u8]) -> Result<(Vec<u8>, KernelWaitStats)> {
     let mut module = Module::new();
-    KernelWait::default().parse_core_module(&mut module, Parser::new(0), wasm)?;
-    Ok(module.finish())
+    let mut pass = KernelWait::default();
+    pass.parse_core_module(&mut module, Parser::new(0), wasm)?;
+    Ok((module.finish(), pass.stats))
 }
 
 #[cfg(test)]
@@ -168,7 +183,10 @@ mod tests {
         code.function(&f1);
         raw.section(&code);
 
-        let rewritten = interruptible_kernel(&raw.finish())?;
+        let (rewritten, stats) = interruptible_kernel(&raw.finish())?;
+        assert_eq!(stats.wait32_rewrites, 1);
+        assert_eq!(stats.wait64_rewrites, 1);
+        assert_eq!(stats.atomic_fences, 0);
         let mut validator = Validator::new_with_features(WasmFeatures::THREADS);
         validator.validate_all(&rewritten)?;
 
@@ -209,6 +227,34 @@ mod tests {
         assert!(saw_wait64_import);
         assert!(!saw_native_wait);
         assert_eq!(calls, vec![0, 1]);
+        Ok(())
+    }
+
+    #[test]
+    fn counts_atomic_fence_instructions_in_smp_pass() -> Result<()> {
+        let mut raw = Module::new();
+        let mut types = TypeSection::new();
+        types.ty().function([], []);
+        raw.section(&types);
+
+        let mut funcs = FunctionSection::new();
+        funcs.function(0);
+        raw.section(&funcs);
+
+        let mut code = CodeSection::new();
+        let mut f0 = Function::new(Vec::<(u32, ValType)>::new());
+        f0.instruction(&Instruction::AtomicFence);
+        f0.instruction(&Instruction::AtomicFence);
+        f0.instruction(&Instruction::End);
+        code.function(&f0);
+        raw.section(&code);
+
+        let (rewritten, stats) = interruptible_kernel(&raw.finish())?;
+        let mut validator = Validator::new_with_features(WasmFeatures::THREADS);
+        validator.validate_all(&rewritten)?;
+        assert_eq!(stats.atomic_fences, 2);
+        assert_eq!(stats.wait32_rewrites, 0);
+        assert_eq!(stats.wait64_rewrites, 0);
         Ok(())
     }
 }
