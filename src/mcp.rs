@@ -379,11 +379,12 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "vm_diff",
-            "description": "Inspect created, modified, and deleted files staged in Copy-on-Write (:cow) mounted workspaces without modifying the host filesystem.",
+            "description": "Inspect created, modified, and deleted files staged in Copy-on-Write (:cow) mounted workspaces without modifying the host filesystem. Set unified=true to also return unified diff text hunks.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "guest_path": { "type": "string", "description": "Optional specific :cow mount path (e.g. '/work'); omit to diff all :cow workspaces" }
+                    "guest_path": { "type": "string", "description": "Optional specific :cow mount path (e.g. '/work'); omit to diff all :cow workspaces" },
+                    "unified": { "type": "boolean", "description": "When true, include a unified diff patch string for text file edits" }
                 }
             }
         },
@@ -613,6 +614,10 @@ fn call_tool(state: &mut McpState, name: &str, args: &Value) -> Result<Value> {
         }
         "vm_diff" => {
             let vm = state.ensure_vm()?;
+            let unified = args
+                .get("unified")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let diffs = if let Some(gp) = args.get("guest_path").and_then(|v| v.as_str()) {
                 vec![vm.workspace_diff(gp)?]
             } else {
@@ -621,12 +626,19 @@ fn call_tool(state: &mut McpState, name: &str, args: &Value) -> Result<Value> {
             let out: Vec<Value> = diffs
                 .into_iter()
                 .map(|d| {
-                    json!({
+                    let mut entry = json!({
                         "guest_path": d.guest_path,
                         "created": d.created,
                         "modified": d.modified,
                         "deleted": d.deleted,
-                    })
+                    });
+                    if unified
+                        && let Ok(patch) = vm.workspace_diff_unified(&d.guest_path)
+                        && !patch.is_empty()
+                    {
+                        entry["patch"] = json!(patch);
+                    }
+                    entry
                 })
                 .collect();
             Ok(json!({ "diffs": out }))

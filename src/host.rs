@@ -1330,6 +1330,7 @@ struct VmState {
     monitor: Arc<Monitor>,
     vmi: Arc<VmiTracker>,
     last_monotonic_ns: AtomicU64,
+    random_get_calls: AtomicU64,
 
     // Shutdown coordination
     // Each worker holds one sender until it has released its VM state.
@@ -2553,6 +2554,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                 fill_random(chunk);
                 vm.mem_write(addr, chunk);
             }
+            vm.random_get_calls.fetch_add(1, Ordering::Release);
             ESUCCESS
         },
     )?;
@@ -3082,7 +3084,7 @@ fn run_forked_task(
 ///
 /// Sharing one `Engine` across boots/branches avoids repeated Cranelift/runtime initialization
 /// and allows compiled `Module`s to be reused directly from memory.
-fn shared_engine() -> Result<Engine> {
+pub fn shared_engine() -> Result<Engine> {
     static ENGINE: OnceLock<Engine> = OnceLock::new();
     if let Some(eng) = ENGINE.get() {
         return Ok(eng.clone());
@@ -3093,6 +3095,9 @@ fn shared_engine() -> Result<Engine> {
     wt_cfg.wasm_multi_memory(false);
     wt_cfg.wasm_simd(true);
     wt_cfg.epoch_interruption(true);
+    // Wasmtime walks its own frames; disabling OS native unwind tables avoids global
+    // libgcc/OS unwind-table registration overhead for dynamically JIT-compiled guest blocks.
+    wt_cfg.native_unwind_info(false);
     let eng = Engine::new(&wt_cfg)?;
     Ok(ENGINE.get_or_init(|| eng).clone())
 }
@@ -3450,6 +3455,7 @@ impl Vm {
             monitor: monitor.clone(),
             vmi: vmi.clone(),
             last_monotonic_ns: AtomicU64::new(ram_restore.map(|s| s.monotonic_ns).unwrap_or(0)),
+            random_get_calls: AtomicU64::new(0),
             workers: Mutex::new(Some(Arc::new(workers))),
             workers_done: Mutex::new(workers_done),
             spawner: Mutex::new(None),
@@ -3803,6 +3809,19 @@ impl Vm {
             }
         }
         let ready_ms = t_boot.elapsed().as_millis() as u64;
+
+        // Guarantee fresh guest entropy after RAM restore/fork: stock unkernel calls
+        // `wasi_snapshot_preview1::random_get` during `kw_resume`, so this fallback only runs
+        // on custom kernels that did not pull host entropy during resume.
+        if is_ram_restore && !is_freebsd && state.random_get_calls.load(Ordering::Acquire) == 0 {
+            let mut seed = [0u8; 64];
+            fill_random(&mut seed);
+            let mut reseed = ExecOptions::shell("cat > /dev/urandom");
+            reseed.user = Some("root".to_string());
+            reseed.stdin = Some(seed.to_vec());
+            reseed.timeout_ms = Some(5_000);
+            let _ = exec_subprocess(&vsock, &reseed);
+        }
 
         // If transparent MITM TLS inspection is enabled, install the ephemeral lab Root CA into
         // the disposable guest trust store (never touches host files).
@@ -4163,6 +4182,12 @@ impl Vm {
     /// Return the pending created/modified/deleted file diff for a `:cow` workspace mount.
     pub fn workspace_diff(&self, guest_path: &str) -> Result<WorkspaceDiff> {
         self.p9.diff_workspace(guest_path)
+    }
+
+    /// Return a unified diff patch (`--- a/...`, `+++ b/...`, `@@ ... @@`) for all staged text
+    /// mutations inside a `:cow` workspace mount.
+    pub fn workspace_diff_unified(&self, guest_path: &str) -> Result<String> {
+        self.p9.diff_workspace_unified(guest_path)
     }
 
     /// Return pending diffs for all `:cow` workspace mounts.
@@ -5316,6 +5341,7 @@ mod tests {
             monitor,
             vmi,
             last_monotonic_ns: AtomicU64::new(0),
+            random_get_calls: AtomicU64::new(0),
             workers: Mutex::new(Some(Arc::new(workers))),
             workers_done: Mutex::new(workers_done),
             spawner: Mutex::new(None),
@@ -5411,8 +5437,10 @@ mod tests {
         let r = parent.exec(&ExecOptions::shell("echo base-state > /tmp/state.txt"))?;
         assert_eq!(r.exit_code, Some(0));
 
-        // 1. Live fork() produces an independent running VM with identical /tmp state.
+        // 1. Live fork() produces an independent running VM with identical /tmp state
+        //    and freshly reseeded guest kernel RNG entropy.
         let child = parent.fork()?;
+        let child2 = parent.fork()?;
         assert_eq!(
             child
                 .exec(&ExecOptions::shell("cat /tmp/state.txt"))?
@@ -5420,6 +5448,21 @@ mod tests {
                 .trim(),
             "base-state"
         );
+        let rng1 = child
+            .exec(&ExecOptions::shell("head -c 32 /dev/urandom | sha256sum"))?
+            .stdout_lossy()
+            .trim()
+            .to_string();
+        let rng2 = child2
+            .exec(&ExecOptions::shell("head -c 32 /dev/urandom | sha256sum"))?
+            .stdout_lossy()
+            .trim()
+            .to_string();
+        assert_ne!(
+            rng1, rng2,
+            "two forked VMs must not share guest /dev/urandom output"
+        );
+        child2.shutdown();
         child.exec(&ExecOptions::shell("echo child-only > /tmp/state.txt"))?;
         assert_eq!(
             parent

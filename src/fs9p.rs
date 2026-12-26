@@ -215,9 +215,13 @@ struct CowLayer {
 }
 
 const MAX_ENTRIES: usize = 2048;
+const MAX_FIDS: usize = 8192;
 const MAX_READDIR_ENTRIES: usize = 65_536;
 const MAX_PATH_BYTES: usize = 1024;
 const MAX_LINK_BYTES: usize = 4096;
+const MAX_UNIFIED_DIFF_FILE_BYTES: usize = 256 * 1024;
+const MAX_UNIFIED_DIFF_TOTAL_BYTES: usize = 512 * 1024;
+const MAX_UNIFIED_DIFF_LINES: usize = 2000;
 
 fn valid_overlay_path(key: &str) -> bool {
     key.len() <= MAX_PATH_BYTES
@@ -1842,6 +1846,83 @@ impl P9Server {
         Ok(guard.diff(Some(&exp.root), &exp.guest_path))
     }
 
+    /// Generate a standard unified diff (`--- a/...`, `+++ b/...`, `@@ ... @@`) for staged `:cow`
+    /// text mutations in `guest_path`. Binary or oversized files emit a concise summary header.
+    pub fn diff_workspace_unified(&self, guest_path: &str) -> Result<String> {
+        let (exp, cow) = self.find_cow_export(guest_path)?;
+        let guard = cow.lock().unwrap();
+        let summary = guard.diff(Some(&exp.root), &exp.guest_path);
+        let mut out = String::new();
+
+        let read_host_bytes = |rel_key: &str| -> Option<Vec<u8>> {
+            let rel = rel_from_key(rel_key);
+            let hp = export_entry(&exp.root, &rel).ok()?;
+            let (mut f, meta) = open_backing_file(&hp).ok()?;
+            if !meta.is_file() || meta.len() as usize > MAX_UNIFIED_DIFF_FILE_BYTES {
+                return None;
+            }
+            let mut buf = Vec::with_capacity(meta.len() as usize);
+            f.read_to_end(&mut buf).ok()?;
+            Some(buf)
+        };
+
+        let read_cow_bytes = |rel_key: &str| -> Option<Vec<u8>> {
+            let rel = rel_from_key(rel_key);
+            let bytes = guard.read_file(&exp.root, &rel).ok()??;
+            (bytes.len() <= MAX_UNIFIED_DIFF_FILE_BYTES).then_some(bytes)
+        };
+
+        let mut emit = |chunk: &str| -> bool {
+            if out.len() + chunk.len() > MAX_UNIFIED_DIFF_TOTAL_BYTES {
+                out.push_str("\n... [unified diff truncated at 512 KiB] ...\n");
+                return false;
+            }
+            out.push_str(chunk);
+            true
+        };
+
+        for rel in &summary.created {
+            let Some(new_bytes) = read_cow_bytes(rel) else {
+                // Directory or oversized file
+                if let Some(CowEntry::Dir { .. }) = guard.entries.get(rel) {
+                    continue;
+                }
+                if !emit(&format!(
+                    "--- /dev/null\n+++ b/{rel}\nBinary or large file created\n"
+                )) {
+                    return Ok(out);
+                }
+                continue;
+            };
+            let chunk = format_unified_file_diff(rel, None, Some(&new_bytes));
+            if !emit(&chunk) {
+                return Ok(out);
+            }
+        }
+        for rel in &summary.modified {
+            let old_bytes = read_host_bytes(rel);
+            let new_bytes = read_cow_bytes(rel);
+            let chunk = match (old_bytes.as_deref(), new_bytes.as_deref()) {
+                (Some(old), Some(new)) => format_unified_file_diff(rel, Some(old), Some(new)),
+                _ => format!("--- a/{rel}\n+++ b/{rel}\nBinary or large files differ\n"),
+            };
+            if !emit(&chunk) {
+                return Ok(out);
+            }
+        }
+        for rel in &summary.deleted {
+            let old_bytes = read_host_bytes(rel);
+            let chunk = match old_bytes.as_deref() {
+                Some(old) => format_unified_file_diff(rel, Some(old), None),
+                None => format!("--- a/{rel}\n+++ /dev/null\nDeleted entry (dir/binary/large)\n"),
+            };
+            if !emit(&chunk) {
+                return Ok(out);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn diff_all_cow_workspaces(&self) -> Vec<WorkspaceDiff> {
         let exports: Vec<Arc<ExportSpec>> =
             self.exports.lock().unwrap().values().cloned().collect();
@@ -2229,7 +2310,7 @@ impl P9ConnSession {
         }
         if mtype == TATTACH {
             let fid = r.u32()?;
-            if self.fids.len() >= 512 || self.fids.contains_key(&fid) {
+            if self.fids.len() >= MAX_FIDS || self.fids.contains_key(&fid) {
                 return Err(ENOSPC);
             }
             let _afid = r.u32()?;
@@ -2331,7 +2412,7 @@ impl P9ConnSession {
                 let nwname = r.u16()? as usize;
                 if nwname > 16
                     || (fid != newfid
-                        && (self.fids.len() >= 512 || self.fids.contains_key(&newfid)))
+                        && (self.fids.len() >= MAX_FIDS || self.fids.contains_key(&newfid)))
                 {
                     return Err(EINVAL);
                 }
@@ -3948,6 +4029,216 @@ impl Writer {
     }
 }
 
+fn format_unified_file_diff(
+    rel: &str,
+    old_bytes: Option<&[u8]>,
+    new_bytes: Option<&[u8]>,
+) -> String {
+    let old_text = match old_bytes {
+        Some(b) => match std::str::from_utf8(b) {
+            Ok(s) if !s.contains('\0') => Some(s),
+            _ => return format!("--- a/{rel}\n+++ b/{rel}\nBinary files differ\n"),
+        },
+        None => None,
+    };
+    let new_text = match new_bytes {
+        Some(b) => match std::str::from_utf8(b) {
+            Ok(s) if !s.contains('\0') => Some(s),
+            _ => return format!("--- a/{rel}\n+++ b/{rel}\nBinary files differ\n"),
+        },
+        None => None,
+    };
+
+    let old_lines: Vec<&str> = old_text.map(|s| s.lines().collect()).unwrap_or_default();
+    let new_lines: Vec<&str> = new_text.map(|s| s.lines().collect()).unwrap_or_default();
+    if old_lines == new_lines {
+        return String::new();
+    }
+
+    let a_header = if old_text.is_some() {
+        format!("a/{rel}")
+    } else {
+        "/dev/null".to_string()
+    };
+    let b_header = if new_text.is_some() {
+        format!("b/{rel}")
+    } else {
+        "/dev/null".to_string()
+    };
+
+    let mut out = format!("--- {a_header}\n+++ {b_header}\n");
+
+    // Bound DP matrix for very large line counts; fall back to full replace hunk if exceeded.
+    if old_lines.len() > MAX_UNIFIED_DIFF_LINES || new_lines.len() > MAX_UNIFIED_DIFF_LINES {
+        out.push_str(&format!(
+            "@@ -1,{} +1,{} @@\n",
+            old_lines.len(),
+            new_lines.len()
+        ));
+        for l in &old_lines {
+            out.push('-');
+            out.push_str(l);
+            out.push('\n');
+        }
+        for l in &new_lines {
+            out.push('+');
+            out.push_str(l);
+            out.push('\n');
+        }
+        return out;
+    }
+
+    // Trim common prefix and suffix to keep the LCS table small in typical edits.
+    let mut prefix = 0usize;
+    while prefix < old_lines.len()
+        && prefix < new_lines.len()
+        && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < old_lines.len() - prefix
+        && suffix < new_lines.len() - prefix
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let a_mid = &old_lines[prefix..old_lines.len() - suffix];
+    let b_mid = &new_lines[prefix..new_lines.len() - suffix];
+
+    #[derive(Clone, Copy)]
+    enum Op<'a> {
+        Eq(&'a str),
+        Del(&'a str),
+        Add(&'a str),
+    }
+
+    let mut ops: Vec<Op<'_>> = Vec::with_capacity(old_lines.len() + new_lines.len());
+    for l in &old_lines[..prefix] {
+        ops.push(Op::Eq(l));
+    }
+
+    let n = a_mid.len();
+    let m = b_mid.len();
+    if n == 0 {
+        for l in b_mid {
+            ops.push(Op::Add(l));
+        }
+    } else if m == 0 {
+        for l in a_mid {
+            ops.push(Op::Del(l));
+        }
+    } else {
+        let cols = m + 1;
+        let mut dp = vec![0u32; (n + 1) * cols];
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                dp[i * cols + j] = if a_mid[i] == b_mid[j] {
+                    dp[(i + 1) * cols + (j + 1)] + 1
+                } else {
+                    dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < n && j < m {
+            if a_mid[i] == b_mid[j] {
+                ops.push(Op::Eq(a_mid[i]));
+                i += 1;
+                j += 1;
+            } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
+                ops.push(Op::Del(a_mid[i]));
+                i += 1;
+            } else {
+                ops.push(Op::Add(b_mid[j]));
+                j += 1;
+            }
+        }
+        while i < n {
+            ops.push(Op::Del(a_mid[i]));
+            i += 1;
+        }
+        while j < m {
+            ops.push(Op::Add(b_mid[j]));
+            j += 1;
+        }
+    }
+
+    for l in &old_lines[old_lines.len() - suffix..] {
+        ops.push(Op::Eq(l));
+    }
+
+    // Group changes into unified hunks with 3 lines of surrounding context.
+    const CTX: usize = 3;
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for (idx, op) in ops.iter().enumerate() {
+        if !matches!(op, Op::Eq(_)) {
+            let start = idx.saturating_sub(CTX);
+            let end = (idx + CTX + 1).min(ops.len());
+            if let Some(last) = ranges.last_mut()
+                && start <= last.1
+            {
+                last.1 = last.1.max(end);
+            } else {
+                ranges.push((start, end));
+            }
+        }
+    }
+
+    for (h_start, h_end) in ranges {
+        let old_start = ops[..h_start]
+            .iter()
+            .filter(|op| matches!(op, Op::Eq(_) | Op::Del(_)))
+            .count();
+        let new_start = ops[..h_start]
+            .iter()
+            .filter(|op| matches!(op, Op::Eq(_) | Op::Add(_)))
+            .count();
+        let old_count = ops[h_start..h_end]
+            .iter()
+            .filter(|op| matches!(op, Op::Eq(_) | Op::Del(_)))
+            .count();
+        let new_count = ops[h_start..h_end]
+            .iter()
+            .filter(|op| matches!(op, Op::Eq(_) | Op::Add(_)))
+            .count();
+        let old_disp = if old_count == 0 {
+            old_start
+        } else {
+            old_start + 1
+        };
+        let new_disp = if new_count == 0 {
+            new_start
+        } else {
+            new_start + 1
+        };
+        out.push_str(&format!(
+            "@@ -{old_disp},{old_count} +{new_disp},{new_count} @@\n"
+        ));
+        for op in &ops[h_start..h_end] {
+            match op {
+                Op::Eq(l) => {
+                    out.push(' ');
+                    out.push_str(l);
+                    out.push('\n');
+                }
+                Op::Del(l) => {
+                    out.push('-');
+                    out.push_str(l);
+                    out.push('\n');
+                }
+                Op::Add(l) => {
+                    out.push('+');
+                    out.push_str(l);
+                    out.push('\n');
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4841,6 +5132,100 @@ mod tests {
         // Calling diff() must not pin any long-lived handle to host.path().
         host.close()?;
         drop(snap);
+        Ok(())
+    }
+
+    #[test]
+    fn unified_diff_emits_hunks_and_binary_headers() -> Result<()> {
+        let host = tempfile::tempdir()?;
+        fs::write(host.path().join("app.txt"), b"line1\nline2\nline3\n")?;
+        fs::write(host.path().join("old.txt"), b"bye\n")?;
+
+        let mut layer = CowLayer::default();
+        let mut modified = CowFile::default();
+        modified
+            .write_at(0, b"line1\nline2-edited\nline3\n", WORKSPACE_DATA_LIMIT)
+            .unwrap();
+        layer.entries.insert(
+            "app.txt".into(),
+            CowEntry::File {
+                data: modified,
+                mode: 0o644,
+                mtime: 0,
+            },
+        );
+        let mut created = CowFile::default();
+        created
+            .write_at(0, b"hello\nworld\n", WORKSPACE_DATA_LIMIT)
+            .unwrap();
+        layer.entries.insert(
+            "new.txt".into(),
+            CowEntry::File {
+                data: created,
+                mode: 0o644,
+                mtime: 0,
+            },
+        );
+        layer.entries.insert("old.txt".into(), CowEntry::Whiteout);
+
+        let vsock = VsockHost::new(Arc::new(|| {}));
+        let server = P9Server::attach(&vsock, None);
+        server.add_export_with_cow(host.path(), "/work", false, Some(layer))?;
+        let patch = server.diff_workspace_unified("/work")?;
+        assert!(patch.contains("--- a/app.txt\n+++ b/app.txt\n"));
+        assert!(patch.contains("-line2\n+line2-edited\n"));
+        assert!(patch.contains("--- /dev/null\n+++ b/new.txt\n"));
+        assert!(patch.contains("+hello\n+world\n"));
+        assert!(patch.contains("--- a/old.txt\n+++ /dev/null\n"));
+        assert!(patch.contains("-bye\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn fid_table_allows_more_than_512_walked_entries() -> Result<()> {
+        let host = tempfile::tempdir()?;
+        let exports = Mutex::new(HashMap::new());
+        let root = Arc::new(Dir::open_ambient_dir(
+            host.path(),
+            cap_tempfile::ambient_authority(),
+        )?);
+        exports.lock().unwrap().insert(
+            "exp".to_string(),
+            Arc::new(ExportSpec {
+                name: "exp".into(),
+                host_root: host.path().to_path_buf(),
+                root,
+                guest_path: "/work".into(),
+                read_only: true,
+                cow: None,
+                attach_claimed: Arc::new(AtomicBool::new(false)),
+            }),
+        );
+        let mut session = P9ConnSession {
+            open_files: Arc::default(),
+            msize: DEFAULT_MSIZE,
+            export: None,
+            fids: HashMap::new(),
+            monitor: None,
+        };
+        // Attach root fid 0
+        let mut attach = Vec::new();
+        attach.extend_from_slice(&0u32.to_le_bytes()); // fid
+        attach.extend_from_slice(&u32::MAX.to_le_bytes()); // afid
+        attach.extend_from_slice(&0u16.to_le_bytes()); // uname
+        attach.extend_from_slice(&3u16.to_le_bytes());
+        attach.extend_from_slice(b"exp");
+        session.handle(&exports, TATTACH, 0, &attach).unwrap();
+
+        // Walk 700 clones of root fid (previously failed with EINVAL at 512)
+        for newfid in 1u32..=700 {
+            let mut walk = Vec::new();
+            walk.extend_from_slice(&0u32.to_le_bytes()); // base fid
+            walk.extend_from_slice(&newfid.to_le_bytes());
+            walk.extend_from_slice(&0u16.to_le_bytes()); // nwname=0 clone
+            session.handle(&exports, TWALK, 0, &walk).unwrap();
+        }
+        assert_eq!(session.fids.len(), 701);
         Ok(())
     }
 }

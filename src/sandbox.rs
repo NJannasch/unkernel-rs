@@ -192,6 +192,27 @@ pub fn fill_random(dst: &mut [u8]) {
 /// Must be called **after** preparing the kernel module and opening the `.erofs` image descriptor,
 /// and **before** spawning VM kernel threads.
 ///
+/// Query the running Linux kernel's Landlock ABI version without restricting the current thread.
+#[cfg(target_os = "linux")]
+pub fn probe_landlock_abi() -> Option<i32> {
+    const SYS_LANDLOCK_CREATE_RULESET: libc::c_long = 444;
+    const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
+    let abi = unsafe {
+        libc::syscall(
+            SYS_LANDLOCK_CREATE_RULESET,
+            std::ptr::null::<libc::c_void>(),
+            0usize,
+            LANDLOCK_CREATE_RULESET_VERSION,
+        ) as i32
+    };
+    (abi > 0).then_some(abi)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn probe_landlock_abi() -> Option<i32> {
+    None
+}
+
 /// Once applied:
 /// - No host filesystem path can be opened except the explicitly granted `paths` (e.g. 9p mounts).
 /// - On Landlock ABI v4+ (Linux >= 6.7), host TCP bind is always blocked; host TCP connect is also

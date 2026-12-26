@@ -812,7 +812,7 @@ pub fn prepare_artifacts_for_cpus(
     };
     let smp = cpus > 1;
     let cwasm_path = ver_dir.join(format!(
-        "unkernel-smp-{cache_id}-wt48-mg1-wait2-{}-ep{}.cwasm",
+        "unkernel-smp-{cache_id}-wt48-mg1-wait2-nu0-{}-ep{}.cwasm",
         std::env::consts::ARCH,
         u8::from(epoch_enabled),
     ));

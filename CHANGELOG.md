@@ -2,6 +2,16 @@
 
 Notable changes to `unkernel-rs`. Full commit history and compare links are available on [GitHub Releases](https://github.com/NJannasch/unkernel-rs/releases).
 
+## [v0.17.0] - 2026-12-26
+
+**Warm-snapshot CLI workflows (`checkpoint` / `--from` / `join`), unified `:cow` diff hunks, 8,192-fid 9P mounts, RNG-reseed guarantees, and JIT/engine parity.**
+
+- **CLI `checkpoint`, `--from FILE`, and `join`:** Added `unkernel-rs checkpoint -o FILE` (`.ukram`, `--uncompressed` `UKRM3`, or `--kwsnap` `KWSNAP1` with `0600` permissions), `--from FILE` on `exec`, `shell`, `serve`, and `wrap-mcp` for ~40 ms warm restores, and `unkernel-rs join --from FILE --port PORT [--tcp]` to bridge stdio directly to a pre-warmed guest `vsock` or loopback TCP server.
+- **Unified `:cow` diff hunks:** Added zero-dependency unified patch generation (`Vm::workspace_diff_unified`, Python `vm.workspace_diff_unified()`, `exec --show-diff`, `serve` `diff` with `"unified": true`, and MCP `vm_diff` with `unified: true`).
+- **9P fid limit raised (`512` → `8192`):** Mounted host repositories with more than 512 cached lookups no longer fail with `EINVAL`.
+- **Guest RNG reseed & JIT/cache improvements:** Verified distinct `/dev/urandom` entropy across forked/restored VMs (with host fallback for custom kernels), disabled OS native unwind tables on Wasmtime's shared `Engine` (`native_unwind_info(false)`) to remove global unwind-table contention on JIT blocks, and aligned `fetch` with `shared_engine()`.
+- **Operational DX & Python parity:** Added `unkernel-rs doctor [--json]`, piped non-TTY `shell` mode (`sh -s` exiting on EOF), and `mounts`/`net`/`allow_hosts`/`sinkhole`/`offline`/`vm_timeout_ms` restore overrides on Python `vm.fork()` and `RamSnapshot.restore()`.
+
 ## [v0.16.0] - 2026-12-26
 
 **Bidirectional upstream `KWSNAP1` snapshot interoperability, 1-line `vm.fork()`, SMP `atomic.fence` verification, and formal `SECURITY.md`.**

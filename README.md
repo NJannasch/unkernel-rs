@@ -24,9 +24,9 @@ cargo add unkernel-rs
 
 ## Why `unkernel-rs`?
 
-- **Draft-mode workspaces (`:cow`):** Mount host folders in an in-memory Copy-on-Write overlay — review diffs, commit the good edits, or discard everything.
+- **Draft-mode workspaces (`:cow`):** Mount host folders in an in-memory Copy-on-Write overlay (up to 8,192 live 9P fids) — review unified diff hunks (`--show-diff`, `workspace_diff_unified`), commit the good edits, or discard everything.
 - **Run Docker Hub & OCI images without Docker (`--image`):** Pull and run any `linux/arm64` image (`alpine:3.21`, `ubuntu:24.04`, `python:3.13-alpine`, `node:22-alpine`) over HTTPS with zero Docker daemon — plus native `--distro alpine`, `debian`, and `freebsd`.
-- **Live-RAM checkpoints (`ram_snapshot`), 1-line `vm.fork()`, & `< 1 ms` warm pools (`VmPool`):** Fork any running VM in one call (`vm.fork()`), save/restore live memory & `/tmp` state in ~40 ms, exchange **`KWSNAP1`** snapshots bidirectionally with upstream Node `unkernel` and `wasmkernel`, or keep pre-warmed branches ready for `< 1 ms` acquire.
+- **Live-RAM checkpoints (`checkpoint` / `--from`), 1-line `vm.fork()`, & `< 1 ms` warm pools (`VmPool`):** Fork any running VM in one call (`vm.fork()`) with automatic guest RNG reseeding, restore `exec`/`serve`/`wrap-mcp`/`shell`/`join` from `.ukram` or upstream **`KWSNAP1`** files in ~40 ms, or keep pre-warmed branches ready for `< 1 ms` acquire.
 - **Parallel Linux workloads** can use 1–16 vCPUs. The default is one. Set `--cpus 4` in the CLI, `Vm(cpus=4)` in Python, or `VmConfig { cpus: 4, ..Default::default() }` in Rust. Live-RAM checkpoints restore the saved CPU count.
 - **Sandbox untrusted MCP servers (`wrap-mcp`):** Lock third-party `npx` / `uvx` stdio MCP servers inside an air-gapped or domain-allowlisted micro-VM.
 - **Freeze-on-Ask & native `--sinkhole`:** Pause the entire guest OS mid-command for approval, or trap all HTTP/HTTPS locally with `200 OK` and zero egress.
@@ -41,23 +41,23 @@ cargo add unkernel-rs
 ```python
 import unkernel_rs
 
-# 1. Air-gapped Linux VM with safe draft-mode (:cow) folder mount
+# 1. Air-gapped Linux VM with safe draft-mode (:cow) folder mount & unified patch preview
 with unkernel_rs.Vm(mounts=["./repo:/work:cow"]) as vm:
     res = vm.shell("uname -a && echo hi > /work/out.txt")
-    print(res.stdout_text, vm.workspace_diff("/work"))  # ./repo untouched until commit!
+    print(res.stdout_text, vm.workspace_diff_unified("/work"))  # ./repo untouched until commit!
 
 # 2. Fork a live running VM in 1 line (~40 ms), or save/load .ukram & upstream KWSNAP1
 with unkernel_rs.Vm(image="alpine:3.21") as vm:
     vm.shell("echo ready > /tmp/state.txt")
 
-    with vm.fork() as branch:  # independent live clone with identical RAM & /tmp
+    with vm.fork() as branch:  # independent live clone with identical RAM & freshly reseeded RNG
         print(branch.shell("cat /tmp/state.txt").stdout_text)  # -> ready
 
     ram = vm.ram_snapshot()
     ram.save("warm.ukram")          # ~5 MB gzip (.ukram)
     ram.save_kwsnap("warm.kwsnap")  # upstream Node unkernel / wasmkernel KWSNAP1
 
-with unkernel_rs.RamSnapshot.load("warm.kwsnap").restore() as restored:
+with unkernel_rs.RamSnapshot.load("warm.kwsnap").restore(mounts=["./repo:/work:cow"]) as restored:
     print(restored.shell("cat /tmp/state.txt").stdout_text)  # -> ready (~40 ms restore!)
 ```
 
@@ -104,6 +104,11 @@ fn main() -> wasmtime::Result<()> {
 ### CLI & MCP (`unkernel-rs`)
 
 ```bash
+# Warm-checkpoint once, then restore into exec / serve / wrap-mcp / join in ~40 ms
+unkernel-rs checkpoint -o warm.ukram -- sh -c 'echo ready > /tmp/state.txt'
+unkernel-rs exec --from warm.ukram -- cat /tmp/state.txt
+unkernel-rs join --from warm.ukram --port 900  # bridge stdio directly to a pre-warmed vsock server
+
 # Run any Docker/OCI image without Docker
 unkernel-rs exec --image alpine:3.21 -- cat /etc/os-release
 
@@ -191,6 +196,9 @@ Upstream `unkernel` relies on V8/Node's experimental WebAssembly JSPI (`WebAssem
 ```bash
 # Download & SHA-256 verify pinned unkernel.wasm + alpine.erofs and build .cwasm cache
 unkernel-rs fetch
+
+# Check host readiness, cache state, and Landlock ABI support
+unkernel-rs doctor
 
 # List downloaded distro images and their paths, including in offline sessions
 unkernel-rs images

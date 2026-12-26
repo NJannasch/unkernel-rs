@@ -41,6 +41,44 @@ fn json_str_to_py(py: Python<'_>, json_str: &str) -> PyResult<Py<PyAny>> {
     Ok(obj.unbind())
 }
 
+fn build_py_restore_options(
+    mounts: Option<Vec<String>>,
+    net: Option<bool>,
+    allow_lan: Option<bool>,
+    allow_hosts: Option<Vec<String>>,
+    sinkhole: Option<bool>,
+    offline: Option<bool>,
+    vm_timeout_ms: Option<u64>,
+) -> PyResult<RestoreOptions> {
+    let mut opts = RestoreOptions::default();
+    if let Some(specs) = mounts {
+        let mut parsed = Vec::with_capacity(specs.len());
+        for s in specs {
+            parsed.push(MountSpec::parse(&s).map_err(to_py_err)?);
+        }
+        opts = opts.mounts(parsed);
+    }
+    if net.is_some() || allow_lan.is_some() || allow_hosts.is_some() || sinkhole.is_some() {
+        let hosts = allow_hosts.unwrap_or_default();
+        let sk = sinkhole.unwrap_or(false);
+        let enabled = net.unwrap_or(!hosts.is_empty() || sk);
+        opts = opts.net(NetConfig {
+            enabled,
+            allow_lan: allow_lan.unwrap_or(false),
+            allow_hosts: hosts,
+            sinkhole: sk,
+            ..NetConfig::default()
+        });
+    }
+    if let Some(off) = offline {
+        opts = opts.offline(off);
+    }
+    if let Some(ms) = vm_timeout_ms {
+        opts = opts.vm_timeout(Duration::from_millis(ms));
+    }
+    Ok(opts)
+}
+
 const MAX_VSOCK_READ_BYTES: usize = 16 * 1024 * 1024;
 
 fn deadline_from_ms(timeout_ms: Option<u64>) -> PyResult<Option<std::time::Instant>> {
@@ -1186,21 +1224,29 @@ impl PyVm {
     /// Fork this running VM into an independent live clone via `ram_snapshot()` + `kw_resume`.
     ///
     /// Both the parent and returned child continue running independently with identical guest RAM,
-    /// `/tmp` / `tmpfs` state, and running processes (~40 ms).
-    #[pyo3(signature = (*, offline=None, vm_timeout_ms=None))]
+    /// `/tmp` / `tmpfs` state, running processes, and freshly reseeded guest kernel RNG (~40 ms).
+    #[pyo3(signature = (*, mounts=None, net=None, allow_lan=None, allow_hosts=None, sinkhole=None, offline=None, vm_timeout_ms=None))]
+    #[allow(clippy::too_many_arguments)]
     fn fork(
         &self,
         py: Python<'_>,
+        mounts: Option<Vec<String>>,
+        net: Option<bool>,
+        allow_lan: Option<bool>,
+        allow_hosts: Option<Vec<String>>,
+        sinkhole: Option<bool>,
         offline: Option<bool>,
         vm_timeout_ms: Option<u64>,
     ) -> PyResult<PyVm> {
-        let mut opts = RestoreOptions::default();
-        if let Some(off) = offline {
-            opts = opts.offline(off);
-        }
-        if let Some(ms) = vm_timeout_ms {
-            opts = opts.vm_timeout(Duration::from_millis(ms));
-        }
+        let opts = build_py_restore_options(
+            mounts,
+            net,
+            allow_lan,
+            allow_hosts,
+            sinkhole,
+            offline,
+            vm_timeout_ms,
+        )?;
         let child =
             py.detach(|| self.with_vm(|vm| vm.fork_with_options(opts).map_err(to_py_err)))?;
         Ok(PyVm {
@@ -1243,6 +1289,12 @@ impl PyVm {
             let d = vm.workspace_diff(guest_path).map_err(to_py_err)?;
             Ok(PyWorkspaceDiff { inner: d })
         })
+    }
+
+    /// Return a unified diff patch (`--- a/...`, `+++ b/...`, `@@ ... @@`) for staged text edits
+    /// on a `:cow` mounted workspace.
+    fn workspace_diff_unified(&self, guest_path: &str) -> PyResult<String> {
+        self.with_vm(|vm| vm.workspace_diff_unified(guest_path).map_err(to_py_err))
     }
 
     /// Inspect staged changes across all `:cow` mounted workspaces.
@@ -1551,10 +1603,34 @@ impl PyRamSnapshot {
     }
 
     /// Restore a live Linux VM from this RAM checkpoint via `kw_resume` (skips kernel boot).
-    fn restore(&self, py: Python<'_>) -> PyResult<PyVm> {
+    ///
+    /// Optional keyword arguments override host-side mounts, networking, sinkhole, offline mode,
+    /// or hard VM timeout on the restored VM.
+    #[pyo3(signature = (*, mounts=None, net=None, allow_lan=None, allow_hosts=None, sinkhole=None, offline=None, vm_timeout_ms=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn restore(
+        &self,
+        py: Python<'_>,
+        mounts: Option<Vec<String>>,
+        net: Option<bool>,
+        allow_lan: Option<bool>,
+        allow_hosts: Option<Vec<String>>,
+        sinkhole: Option<bool>,
+        offline: Option<bool>,
+        vm_timeout_ms: Option<u64>,
+    ) -> PyResult<PyVm> {
+        let opts = build_py_restore_options(
+            mounts,
+            net,
+            allow_lan,
+            allow_hosts,
+            sinkhole,
+            offline,
+            vm_timeout_ms,
+        )?;
         let snap = self.inner.clone();
         let vm = py
-            .detach(move || snap.restore(None, None))
+            .detach(move || snap.restore_with_options(opts))
             .map_err(to_py_err)?;
         Ok(PyVm {
             inner: Mutex::new(Some(Arc::new(vm))),
