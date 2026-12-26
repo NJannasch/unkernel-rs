@@ -3095,8 +3095,10 @@ pub fn shared_engine() -> Result<Engine> {
     wt_cfg.wasm_multi_memory(false);
     wt_cfg.wasm_simd(true);
     wt_cfg.epoch_interruption(true);
-    // Wasmtime walks its own frames; disabling OS native unwind tables avoids global
-    // libgcc/OS unwind-table registration overhead for dynamically JIT-compiled guest blocks.
+    // Wasmtime walks its own frames; disabling OS native unwind tables on non-Windows avoids
+    // global libgcc/OS unwind-table registration overhead for dynamically JIT-compiled blocks.
+    // Windows SEH requires native unwind info to remain enabled.
+    #[cfg(not(windows))]
     wt_cfg.native_unwind_info(false);
     let eng = Engine::new(&wt_cfg)?;
     Ok(ENGINE.get_or_init(|| eng).clone())

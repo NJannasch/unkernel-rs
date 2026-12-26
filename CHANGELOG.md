@@ -2,6 +2,11 @@
 
 Notable changes to `unkernel-rs`. Full commit history and compare links are available on [GitHub Releases](https://github.com/NJannasch/unkernel-rs/releases).
 
+## [v0.17.1] - 2026-12-26
+
+- **Windows fix:** Guard `native_unwind_info(false)` with `#[cfg(not(windows))]` so Wasmtime SEH unwind tables remain enabled on Windows builds.
+- **Agent-native docs & examples:** Added `llms.txt`, `skills/unkernel-rs/SKILL.md`, and Python AI-agent recipes (`agent_cow_fork.py`, `tool_use_sandbox.py`).
+
 ## [v0.17.0] - 2026-12-26
 
 **Warm-snapshot CLI workflows (`checkpoint` / `--from` / `join`), unified `:cow` diff hunks, 8,192-fid 9P mounts, RNG-reseed guarantees, and JIT/engine parity.**
