@@ -8,6 +8,7 @@ Notable changes to `unkernel-rs`. Full commit history and compare links are avai
 
 - **Precompiled Android CLI binaries (`aarch64-linux-android` & `x86_64-linux-android`):** Added NDK cross-compiled Android CLI archives (API 24+, 16 KiB ELF page alignment for Android 15/16) to GitHub Releases. Verified on Android 16 (API 36, `SELinux=Enforcing`) with Linux 7.x boot, `:cow` 9P workspace mounts, default air-gap isolation, and `--net` allowlisted HTTPS egress — no root required.
 - **PEP 738 Android Python wheels (`android_24_arm64_v8a` & `android_24_x86_64`):** Added `cibuildwheel` + `maturin` (`abi3-py39`, `abi3audit --strict` verified) Android wheel publishing to PyPI for Python 3.13+ / Termux environments.
+- **Android APK JNI example (`examples/android-app/`):** Added a self-contained Rust `cdylib` + JNI Android app example verified live inside an unprivileged Android 16 (`u:r:untrusted_app:s0`, `targetSdkVersion=36`, 16 KiB aligned) APK (~750 ms warm boot from app-private `.cwasm` cache, `:cow` unified diff, and allowlisted HTTPS).
 - **Clearer air-gapped-by-default docs:** Highlighted upfront in both `README.md` and `bindings/python/README.md` that every VM boots air-gapped with zero outbound networking until you explicitly opt in (`--net` / `--allow-host` in the CLI, `net=True` / `allow_hosts=[...]` in Python, or `NetConfig` in Rust), and documented Android / Termux install and `--image` zero-daemon OCI usage.
 
 ```bash

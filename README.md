@@ -28,6 +28,7 @@ cargo add unkernel-rs
 **Android / Termux (experimental, no root required):**
 - Download the precompiled `aarch64-linux-android` CLI archive from [GitHub Releases](https://github.com/NJannasch/unkernel-rs/releases), or build inside [Termux](https://termux.dev/en/) with `pkg install rust clang && cargo install unkernel-rs`.
 - For Python on Android (Python 3.13+ / PEP 738), `pip install unkernel-rs` installs prebuilt `android_24_arm64_v8a` / `android_24_x86_64` wheels.
+- To embed `unkernel-rs` directly inside an Android APK (`untrusted_app` SELinux sandbox, 16 KiB aligned, ~750 ms warm boot on Android 16), see [`examples/android-app/`](examples/android-app/).
 - Host Linux Landlock (`--sandbox`) is automatically skipped on Android; instead of running `dockerd` inside the guest, pull and run OCI/Docker Hub images directly with `unkernel-rs exec --net --image alpine:3.21 -- sh`.
 
 ---
