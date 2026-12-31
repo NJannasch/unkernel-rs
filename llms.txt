@@ -98,7 +98,7 @@ with unkernel_rs.RamSnapshot.load("warm.kwsnap").restore(sinkhole=True) as isola
 }
 ```
 
-MCP tools include: `vm_exec`, `vm_diff` (`unified: true` for patches), `vm_read_file`, `vm_commit`, `vm_discard`, `vm_snapshot`, `vm_branch_exec`, `vm_ram_snapshot`, `vm_diff_ram`, `vm_procs`.
+MCP tools include: `vm_exec`, `vm_snapshot`, `vm_save_snapshot`, `vm_load_snapshot`, `vm_branch_exec`, `vm_diff` (`unified: true` for patches), `vm_read_file`, `vm_commit`, `vm_discard`, `vm_ram_snapshot`, `vm_diff_ram`, and `vm_inspect`.
 
 ## Key Files
 

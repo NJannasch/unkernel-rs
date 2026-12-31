@@ -13,6 +13,14 @@ Native Rust + `wasmtime` host library and CLI for [`pithings/unkernel`](https://
 
 This repository is dual-licensed MIT OR Apache-2.0. Do **not** commit `unkernel.wasm` (GPL-2.0-only) or distro `.erofs` images into Git; fetch and cache them at runtime in `~/.cache/unkernel-rs/` with pinned SHA-256 verification.
 
+## Documentation Maintenance
+
+Keep the reference docs synchronized whenever public interfaces change:
+- **CLI flags / subcommands (`src/main.rs`) & MCP tools (`src/mcp.rs`):** update `docs/cli.md`, `llms.txt`, and `skills/unkernel-rs/SKILL.md`.
+- **Python bindings (`bindings/python/src/lib.rs`, `mcp.py`):** update `bindings/python/python/unkernel_rs/__init__.pyi` and `docs/python.md`.
+- **UniFFI Kotlin/Swift bindings (`bindings/uniffi/src/lib.rs`) & Android support:** update `docs/android-and-mobile.md`.
+- Keep `docs/index.md` updated as the GitHub Pages landing page (`/docs` on `main`).
+
 ## Build & Verify
 
 ```bash

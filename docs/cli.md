@@ -131,7 +131,7 @@ Reads one JSON request object per line on `stdin` and writes JSON responses on `
 - Snapshots & timeline: `snapshot`, `restore`, `checkpoint`, `rewind`, `timeline`, `timeline_prune` (+ `timeline_keep`), `diff_ram` (`[step_a, step_b]`)
 
 ### `mcp` & `wrap-mcp`
-- `mcp`: `--snapshot-dir <DIR>` (defaults to `<cache-dir>/snapshots`).
+- `mcp`: `--snapshot-dir <DIR>` (defaults to `<cache-dir>/snapshots`). Exposes 12 MCP tools over stdio JSON-RPC 2.0: `vm_exec`, `vm_snapshot`, `vm_save_snapshot`, `vm_load_snapshot`, `vm_branch_exec`, `vm_diff`, `vm_read_file`, `vm_commit`, `vm_discard`, `vm_ram_snapshot`, `vm_diff_ram`, and `vm_inspect`.
 - `wrap-mcp`: `--setup <SHELL_CMD>`, `-u, --user`, `-w, --cwd`, `-e, --env`, `-- <MCP_CMD...>`.
 
 ### `audit-pkg`
