@@ -6,7 +6,7 @@ API_LEVEL="${API_LEVEL:-24}"
 ABIS="${ABIS:-arm64-v8a x86_64}"
 
 ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
-NDK_ROOT="${ANDROID_NDK_HOME:-$(ls -d "${ANDROID_HOME}"/ndk/* 2>/dev/null | sort -V | tail -n 1)}"
+NDK_ROOT="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-$(ls -d "${ANDROID_HOME}"/ndk/* 2>/dev/null | sort -V | tail -n 1)}}"
 if [ -z "${NDK_ROOT}" ] || [ ! -d "${NDK_ROOT}" ]; then
   echo "Android NDK not found under ${ANDROID_HOME}/ndk" >&2
   exit 1
@@ -42,7 +42,7 @@ for ABI in ${ABIS}; do
       "CC_${TARGET_LOWER}=${CC_BIN}" \
       "AR_${TARGET_LOWER}=${TOOLCHAIN}/bin/llvm-ar" \
       "RANLIB_${TARGET_LOWER}=${TOOLCHAIN}/bin/llvm-ranlib" \
-      cargo build --release --lib --target "${TARGET}"
+      cargo build --release --locked --lib --target "${TARGET}"
   )
 
   mkdir -p "${JNI_OUT}/${ABI}"
@@ -54,7 +54,7 @@ done
 echo "==> Generating Kotlin bindings into ${KT_OUT}"
 (
   cd "${ROOT_DIR}"
-  cargo run --bin uniffi-bindgen -- generate \
+  cargo run --locked --bin uniffi-bindgen -- generate \
     --library "${FIRST_SO}" \
     --language kotlin \
     --out-dir "${KT_OUT}"

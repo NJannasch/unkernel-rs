@@ -10,7 +10,7 @@ mkdir -p "${SWIFT_OUT}" "${HEADERS_OUT}"
 echo "==> Building libunkernel_uniffi (${TARGET})"
 (
   cd "${ROOT_DIR}"
-  cargo build --release --lib --target "${TARGET}"
+  cargo build --release --locked --lib --target "${TARGET}"
 )
 
 LIB_EXT="dylib"
@@ -21,7 +21,7 @@ LIB_PATH="${CARGO_TARGET_DIR:-${ROOT_DIR}/target}/${TARGET}/release/libunkernel_
 echo "==> Generating Swift bindings into ${SWIFT_OUT}"
 (
   cd "${ROOT_DIR}"
-  cargo run --release --bin uniffi-bindgen -- generate \
+  cargo run --locked --bin uniffi-bindgen -- generate \
     --library "${LIB_PATH}" \
     --language swift \
     --out-dir "${HEADERS_OUT}"
