@@ -8,6 +8,14 @@ bindings/python/.pytest_cache
 bindings/python/python/**/*.so
 bindings/python/python/**/*.pyd
 bindings/python/python/**/*.dylib
+bindings/uniffi/target
+bindings/uniffi/generated
+bindings/uniffi/dist
+bindings/uniffi/android/build
+bindings/uniffi/android/src/main/jniLibs
+bindings/uniffi/android/src/main/kotlin
+bindings/uniffi/swift/Sources
+bindings/uniffi/swift/.build
 **/*.rs.bk
 *.cwasm
 *.wasm

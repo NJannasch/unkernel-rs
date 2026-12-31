@@ -1,0 +1,29 @@
+[package]
+name = "unkernel-rs-uniffi"
+version = "0.17.2"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+description = "Kotlin (Android) and Swift (macOS/iOS) UniFFI bindings for unkernel-rs"
+publish = false
+
+[lib]
+name = "unkernel_uniffi"
+crate-type = ["lib", "staticlib", "cdylib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+
+[dependencies]
+serde_json = "1.0"
+thiserror = "2.0"
+uniffi = { version = "0.33", features = ["cli"] }
+unkernel-rs = { path = "../.." }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+strip = "debuginfo"
+lto = "thin"
