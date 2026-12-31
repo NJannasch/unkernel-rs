@@ -257,6 +257,260 @@ pub struct CachedDistroImage {
     pub size_bytes: u64,
 }
 
+/// Artifact category stored under the `unkernel-rs` cache root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheKind {
+    Distro,
+    Oci,
+    Kernel,
+    Cwasm,
+}
+
+/// Single cached artifact entry discovered under `cache_root`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CacheEntry {
+    pub kind: CacheKind,
+    pub path: PathBuf,
+    pub size_bytes: u64,
+}
+
+/// Selection flags for [`clear_cache`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CacheClearOptions {
+    pub distro: bool,
+    pub oci: bool,
+    pub kernel: bool,
+    pub cwasm: bool,
+    pub dry_run: bool,
+}
+
+impl CacheClearOptions {
+    /// Default image-cache clear: removes downloaded distro images and OCI image caches
+    /// while preserving compiled `.cwasm` kernels and `unkernel.wasm`.
+    pub fn images_only() -> Self {
+        Self {
+            distro: true,
+            oci: true,
+            kernel: false,
+            cwasm: false,
+            dry_run: false,
+        }
+    }
+
+    /// Clear every re-downloadable/re-compilable artifact bucket (`distro`, `oci`, `kernel`, `cwasm`).
+    /// Never removes `snapshots/` or unrecognized files.
+    pub fn all() -> Self {
+        Self {
+            distro: true,
+            oci: true,
+            kernel: true,
+            cwasm: true,
+            dry_run: false,
+        }
+    }
+
+    fn matches(&self, kind: CacheKind) -> bool {
+        match kind {
+            CacheKind::Distro => self.distro,
+            CacheKind::Oci => self.oci,
+            CacheKind::Kernel => self.kernel,
+            CacheKind::Cwasm => self.cwasm,
+        }
+    }
+}
+
+/// Summary returned by [`clear_cache`].
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CacheClearReport {
+    pub cache_dir: PathBuf,
+    pub dry_run: bool,
+    pub removed_files: usize,
+    pub removed_dirs: usize,
+    pub freed_bytes: u64,
+    pub entries: Vec<CacheEntry>,
+}
+
+fn classify_release_file(path: &Path) -> Option<CacheKind> {
+    let name = path.file_name()?.to_str()?;
+    if name.eq_ignore_ascii_case("unkernel.wasm") || name.eq_ignore_ascii_case("freebsd.wasm") {
+        return Some(CacheKind::Kernel);
+    }
+    let ext = path.extension().and_then(|e| e.to_str())?;
+    if ext.eq_ignore_ascii_case("erofs")
+        || ext.eq_ignore_ascii_case("ext4")
+        || ext.eq_ignore_ascii_case("uzip")
+    {
+        Some(CacheKind::Distro)
+    } else if ext.eq_ignore_ascii_case("cwasm") {
+        Some(CacheKind::Cwasm)
+    } else {
+        None
+    }
+}
+
+fn collect_oci_files(dir: &Path, out: &mut Vec<CacheEntry>, dirs_to_prune: &mut Vec<PathBuf>) -> Result<()> {
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("lstat {}", dir.display())),
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Ok(());
+    }
+    let Some(entries) = read_cache_dir(dir)? else {
+        return Ok(());
+    };
+    for entry in entries {
+        let path = entry?.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("lstat {}", path.display())),
+        };
+        if meta.file_type().is_symlink() {
+            // Unlink unpacked guest symlinks inside oci/ without ever following or touching targets.
+            out.push(CacheEntry {
+                kind: CacheKind::Oci,
+                path,
+                size_bytes: 0,
+            });
+            continue;
+        }
+        if meta.is_dir() {
+            collect_oci_files(&path, out, dirs_to_prune)?;
+        } else if meta.is_file() {
+            out.push(CacheEntry {
+                kind: CacheKind::Oci,
+                path,
+                size_bytes: meta.len(),
+            });
+        }
+    }
+    dirs_to_prune.push(dir.to_path_buf());
+    Ok(())
+}
+
+/// Discover all managed cache artifacts under `cache_root` without following symlinks
+/// and without touching `snapshots/` or unrecognized user files.
+pub fn inspect_cache(cache_root: &Path) -> Result<Vec<CacheEntry>> {
+    let mut entries = Vec::new();
+    let mut _dirs = Vec::new();
+    collect_managed_cache(cache_root, &mut entries, &mut _dirs)?;
+    entries.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.path.cmp(&b.path)));
+    Ok(entries)
+}
+
+fn collect_managed_cache(
+    cache_root: &Path,
+    entries: &mut Vec<CacheEntry>,
+    candidate_dirs: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let root_meta = match fs::symlink_metadata(cache_root) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("lstat {}", cache_root.display())),
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Ok(());
+    }
+    let Some(children) = read_cache_dir(cache_root)? else {
+        return Ok(());
+    };
+    for child in children {
+        let dir = child?.path();
+        let meta = match fs::symlink_metadata(&dir) {
+            Ok(m) => m,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("lstat {}", dir.display())),
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name == "oci-v2" || name == "oci" {
+            collect_oci_files(&dir, entries, candidate_dirs)?;
+        } else if name == "freebsd" || (name.starts_with('v') && name.len() > 1) {
+            let Some(files) = read_cache_dir(&dir)? else {
+                continue;
+            };
+            for file in files {
+                let path = file?.path();
+                let fmeta = match fs::symlink_metadata(&path) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e).with_context(|| format!("lstat {}", path.display())),
+                };
+                if fmeta.file_type().is_symlink() || !fmeta.is_file() {
+                    continue;
+                }
+                if let Some(kind) = classify_release_file(&path) {
+                    entries.push(CacheEntry {
+                        kind,
+                        path,
+                        size_bytes: fmeta.len(),
+                    });
+                }
+            }
+            candidate_dirs.push(dir);
+        }
+    }
+    Ok(())
+}
+
+/// Remove selected managed cache artifacts under `cache_root` (never follows symlinks and
+/// never touches `snapshots/` or unknown files).
+pub fn clear_cache(cache_root: &Path, opts: CacheClearOptions) -> Result<CacheClearReport> {
+    let mut all_entries = Vec::new();
+    let mut candidate_dirs = Vec::new();
+    collect_managed_cache(cache_root, &mut all_entries, &mut candidate_dirs)?;
+
+    let mut matched: Vec<CacheEntry> = all_entries
+        .into_iter()
+        .filter(|e| opts.matches(e.kind))
+        .collect();
+    matched.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.path.cmp(&b.path)));
+
+    let mut freed_bytes = 0u64;
+    let mut removed_files = 0usize;
+    let mut removed_dirs = 0usize;
+
+    for entry in &matched {
+        if !opts.dry_run {
+            match fs::remove_file(&entry.path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(e).with_context(|| format!("remove {}", entry.path.display()));
+                }
+            }
+        }
+        freed_bytes = freed_bytes.saturating_add(entry.size_bytes);
+        removed_files += 1;
+    }
+
+    if !opts.dry_run {
+        // Remove now-empty managed subdirectories deepest-first (never removes cache_root itself).
+        candidate_dirs.sort_by_key(|b| std::cmp::Reverse(b.components().count()));
+        for dir in candidate_dirs {
+            if fs::remove_dir(&dir).is_ok() {
+                removed_dirs += 1;
+            }
+        }
+    }
+
+    Ok(CacheClearReport {
+        cache_dir: cache_root.to_path_buf(),
+        dry_run: opts.dry_run,
+        removed_files,
+        removed_dirs,
+        freed_bytes,
+        entries: matched,
+    })
+}
+
 /// List distro image files in the configured cache and the upstream fallback cache.
 pub fn list_cached_distro_images(cache_root: &Path) -> Result<Vec<CachedDistroImage>> {
     let upstream_root = upstream_unkernel_cache_root().filter(|root| root != cache_root);
@@ -1046,6 +1300,73 @@ mod tests {
             let bytes = fs::read(&path)?;
             assert!(bytes.starts_with(b"UKCW2"));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn clear_cache_defaults_to_downloaded_images_and_preserves_snapshots_and_symlinks() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let vdir = root.path().join("v0.1.5");
+        let ocidir = root.path().join("oci-v2");
+        let fbdir = root.path().join("freebsd");
+        let snapdir = root.path().join("snapshots");
+        fs::create_dir_all(&vdir)?;
+        fs::create_dir_all(&ocidir)?;
+        fs::create_dir_all(&fbdir)?;
+        fs::create_dir_all(&snapdir)?;
+
+        fs::write(vdir.join("alpine.erofs"), vec![1u8; 1024])?;
+        fs::write(vdir.join("unkernel.wasm"), vec![2u8; 512])?;
+        fs::write(vdir.join("kernel.cwasm"), vec![3u8; 256])?;
+        fs::write(vdir.join("notes.txt"), b"keep-unknown")?;
+        fs::write(ocidir.join("abc.blob"), vec![4u8; 2048])?;
+        fs::write(ocidir.join("abc.recipe"), b"{}")?;
+        fs::write(fbdir.join("freebsd-minimal.uzip"), vec![5u8; 128])?;
+        fs::write(fbdir.join("freebsd.wasm"), vec![6u8; 64])?;
+        fs::write(snapdir.join("warm.ukram"), b"user-snapshot")?;
+
+        // Symlink outside cache must never be followed or deleted; symlink inside oci/ is unlinked
+        // cleanly without touching its target so legacy unpacked rootfs directories can be pruned.
+        let outside = tempfile::tempdir()?;
+        let outside_file = outside.path().join("secret.erofs");
+        fs::write(&outside_file, b"do-not-delete")?;
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_file, vdir.join("linked.erofs"))?;
+            std::os::unix::fs::symlink(&outside_file, ocidir.join("guest-link"))?;
+        }
+
+        // Dry run reports image bytes without deleting anything.
+        let mut dry = CacheClearOptions::images_only();
+        dry.dry_run = true;
+        let dry_report = clear_cache(root.path(), dry)?;
+        let expected_img_files = if cfg!(unix) { 5 } else { 4 };
+        assert_eq!(dry_report.removed_files, expected_img_files);
+        assert_eq!(dry_report.freed_bytes, 1024 + 2048 + 2 + 128);
+        assert!(vdir.join("alpine.erofs").exists());
+
+        // Real images-only clear removes distro + OCI images, preserves kernel/cwasm/snapshots/unknown/symlink target.
+        let img_report = clear_cache(root.path(), CacheClearOptions::images_only())?;
+        assert_eq!(img_report.removed_files, expected_img_files);
+        assert!(!vdir.join("alpine.erofs").exists());
+        assert!(!ocidir.exists());
+        assert!(!fbdir.join("freebsd-minimal.uzip").exists());
+        assert!(vdir.join("unkernel.wasm").exists());
+        assert!(vdir.join("kernel.cwasm").exists());
+        assert!(vdir.join("notes.txt").exists());
+        assert!(fbdir.join("freebsd.wasm").exists());
+        assert!(snapdir.join("warm.ukram").exists());
+        assert!(outside_file.exists());
+
+        // --all clears remaining kernel + cwasm buckets and still preserves snapshots + unknown files.
+        let all_report = clear_cache(root.path(), CacheClearOptions::all())?;
+        assert_eq!(all_report.removed_files, 3);
+        assert!(!vdir.join("unkernel.wasm").exists());
+        assert!(!vdir.join("kernel.cwasm").exists());
+        assert!(!fbdir.exists());
+        assert!(vdir.join("notes.txt").exists());
+        assert!(snapdir.join("warm.ukram").exists());
+        assert!(outside_file.exists());
         Ok(())
     }
 }

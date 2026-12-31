@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use unkernel_rs::cache::{
-    DEFAULT_UNKERNEL_VERSION, KernelCacheMode, default_cache_dir, list_cached_distro_images,
-    prepare_artifacts_for_cpus,
+    CacheClearOptions, CacheKind, DEFAULT_UNKERNEL_VERSION, KernelCacheMode, clear_cache,
+    default_cache_dir, inspect_cache, list_cached_distro_images, prepare_artifacts_for_cpus,
 };
 use unkernel_rs::{
     ApprovalDecision, AuditEvent, ExecOptions, MonitorConfig, MountSpec, NetConfig, RamSnapshot,
@@ -412,11 +412,29 @@ enum Commands {
         vm: CommonVmArgs,
     },
 
-    /// List locally cached distro images
+    /// List (or clear) locally cached distro and OCI images
     Images {
         /// Override the unkernel-rs artifact cache directory
         #[arg(long)]
         cache_dir: Option<PathBuf>,
+
+        /// Clear cached downloaded distro and OCI images
+        #[arg(long)]
+        clear: bool,
+
+        /// Preview files that would be removed without deleting anything (use with --clear)
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Emit output as JSON (use with --clear)
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Inspect or clear the local artifact cache (distro images, OCI layers, kernel bundles, compiled .cwasm)
+    Cache {
+        #[command(subcommand)]
+        action: CacheAction,
     },
 
     /// Check host environment, artifact cache, and Landlock sandbox readiness
@@ -655,6 +673,55 @@ enum Commands {
 }
 
 #[derive(Subcommand, Debug)]
+enum CacheAction {
+    /// Show disk usage of cached distro images, OCI layers, kernel bundles, and compiled .cwasm files
+    Status {
+        /// Override the unkernel-rs artifact cache directory
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+
+        /// Emit cache status as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Clear cached downloaded images (distro + OCI by default) or all re-downloadable artifacts
+    Clear {
+        /// Override the unkernel-rs artifact cache directory
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+
+        /// Clear cached distro images (.erofs, .ext4, freebsd-minimal.uzip)
+        #[arg(long)]
+        distro: bool,
+
+        /// Clear cached OCI/Docker image blobs and recipes (oci-v2/)
+        #[arg(long)]
+        oci: bool,
+
+        /// Clear cached kernel Wasm bundles (unkernel.wasm, freebsd.wasm)
+        #[arg(long)]
+        kernel: bool,
+
+        /// Clear compiled Wasmtime machine-code caches (.cwasm)
+        #[arg(long)]
+        cwasm: bool,
+
+        /// Clear all managed cache buckets (distro, oci, kernel, and cwasm; preserves snapshots/)
+        #[arg(long)]
+        all: bool,
+
+        /// Preview files that would be removed without deleting anything
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Emit clear report as JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 enum ReplayAction {
     /// List recorded timeline steps and current disk usage vs budget
     List,
@@ -796,7 +863,50 @@ fn run() -> Result<i32> {
     let cli = Cli::parse();
     match cli.command {
         Commands::Fetch { vm } => cmd_fetch(vm),
-        Commands::Images { cache_dir } => cmd_images(cache_dir),
+        Commands::Images {
+            cache_dir,
+            clear,
+            dry_run,
+            json,
+        } => {
+            if clear {
+                let mut opts = CacheClearOptions::images_only();
+                opts.dry_run = dry_run;
+                cmd_cache_clear(cache_dir, opts, json)
+            } else {
+                cmd_images(cache_dir)
+            }
+        }
+        Commands::Cache { action } => match action {
+            CacheAction::Status { cache_dir, json } => cmd_cache_status(cache_dir, json),
+            CacheAction::Clear {
+                cache_dir,
+                distro,
+                oci,
+                kernel,
+                cwasm,
+                all,
+                dry_run,
+                json,
+            } => {
+                let any_explicit = distro || oci || kernel || cwasm;
+                let mut opts = if all {
+                    CacheClearOptions::all()
+                } else if any_explicit {
+                    CacheClearOptions {
+                        distro,
+                        oci,
+                        kernel,
+                        cwasm,
+                        dry_run,
+                    }
+                } else {
+                    CacheClearOptions::images_only()
+                };
+                opts.dry_run = dry_run;
+                cmd_cache_clear(cache_dir, opts, json)
+            }
+        },
         Commands::Doctor { cache_dir, json } => cmd_doctor(cache_dir, json),
         Commands::Checkpoint {
             vm,
@@ -945,6 +1055,93 @@ fn cmd_images(cache_dir: Option<PathBuf>) -> Result<i32> {
             image.release,
             image.path.display()
         )?;
+    }
+    Ok(0)
+}
+
+fn cmd_cache_status(cache_dir: Option<PathBuf>, json: bool) -> Result<i32> {
+    let cache_root = cache_dir.unwrap_or_else(default_cache_dir);
+    let entries = inspect_cache(&cache_root)?;
+    let mut counts: BTreeMap<&'static str, (usize, u64)> = BTreeMap::new();
+    for k in ["distro", "oci", "kernel", "cwasm"] {
+        counts.insert(k, (0, 0));
+    }
+    let mut total_bytes = 0u64;
+    for entry in &entries {
+        let key = match entry.kind {
+            CacheKind::Distro => "distro",
+            CacheKind::Oci => "oci",
+            CacheKind::Kernel => "kernel",
+            CacheKind::Cwasm => "cwasm",
+        };
+        let slot = counts.entry(key).or_insert((0, 0));
+        slot.0 += 1;
+        slot.1 = slot.1.saturating_add(entry.size_bytes);
+        total_bytes = total_bytes.saturating_add(entry.size_bytes);
+    }
+
+    let mut out = io::stdout().lock();
+    if json {
+        let payload = serde_json::json!({
+            "cache_dir": cache_root.display().to_string(),
+            "total_files": entries.len(),
+            "total_bytes": total_bytes,
+            "categories": counts.iter().map(|(k, (n, b))| {
+                (*k, serde_json::json!({ "files": n, "bytes": b }))
+            }).collect::<BTreeMap<_, _>>(),
+            "entries": entries,
+        });
+        writeln!(out, "{}", serde_json::to_string_pretty(&payload)?)?;
+        return Ok(0);
+    }
+
+    writeln!(out, "Cache directory {}", cache_root.display())?;
+    writeln!(out, "\n{:<10} {:>8} {:>12}", "CATEGORY", "FILES", "SIZE (MiB)")?;
+    for k in ["distro", "oci", "kernel", "cwasm"] {
+        let (n, b) = counts[k];
+        writeln!(out, "{k:<10} {n:>8} {:>12.2}", b as f64 / 1_048_576.0)?;
+    }
+    writeln!(
+        out,
+        "{:<10} {:>8} {:>12.2}",
+        "total",
+        entries.len(),
+        total_bytes as f64 / 1_048_576.0
+    )?;
+    Ok(0)
+}
+
+fn cmd_cache_clear(cache_dir: Option<PathBuf>, opts: CacheClearOptions, json: bool) -> Result<i32> {
+    let cache_root = cache_dir.unwrap_or_else(default_cache_dir);
+    let report = clear_cache(&cache_root, opts)?;
+    let mut out = io::stdout().lock();
+    if json {
+        writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
+        return Ok(0);
+    }
+
+    let verb = if report.dry_run {
+        "Would remove"
+    } else {
+        "Removed"
+    };
+    let freed_mib = report.freed_bytes as f64 / 1_048_576.0;
+    writeln!(
+        out,
+        "{verb} {} file(s) ({freed_mib:.2} MiB) from {}",
+        report.removed_files,
+        report.cache_dir.display()
+    )?;
+    if report.dry_run {
+        for entry in &report.entries {
+            writeln!(
+                out,
+                "  [{:?}] {:.2} MiB  {}",
+                entry.kind,
+                entry.size_bytes as f64 / 1_048_576.0,
+                entry.path.display()
+            )?;
+        }
     }
     Ok(0)
 }
