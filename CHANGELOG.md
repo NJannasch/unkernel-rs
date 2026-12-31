@@ -2,6 +2,19 @@
 
 Notable changes to `unkernel-rs`. Full commit history and compare links are available on [GitHub Releases](https://github.com/NJannasch/unkernel-rs/releases).
 
+## [v0.17.2] - 2026-12-31
+
+**Experimental Android & Termux support (CLI binaries + PEP 738 Python wheels) and explicit air-gap defaults documentation (#10).**
+
+- **Precompiled Android CLI binaries (`aarch64-linux-android` & `x86_64-linux-android`):** Added NDK cross-compiled Android CLI archives (API 24+, 16 KiB ELF page alignment for Android 15/16) to GitHub Releases. Verified on Android 16 (API 36, `SELinux=Enforcing`) with Linux 7.x boot, `:cow` 9P workspace mounts, default air-gap isolation, and `--net` allowlisted HTTPS egress — no root required.
+- **PEP 738 Android Python wheels (`android_24_arm64_v8a` & `android_24_x86_64`):** Added `cibuildwheel` + `maturin` (`abi3-py39`, `abi3audit --strict` verified) Android wheel publishing to PyPI for Python 3.13+ / Termux environments.
+- **Clearer air-gapped-by-default docs:** Highlighted upfront in both `README.md` and `bindings/python/README.md` that every VM boots air-gapped with zero outbound networking until you explicitly opt in (`--net` / `--allow-host` in the CLI, `net=True` / `allow_hosts=[...]` in Python, or `NetConfig` in Rust), and documented Android / Termux install and `--image` zero-daemon OCI usage.
+
+```bash
+# On Android / Termux (no root required) — pull & run an OCI image with explicit opt-in networking:
+unkernel-rs exec --net --image alpine:3.21 -- cat /etc/os-release
+```
+
 ## [v0.17.1] - 2026-12-26
 
 - **Windows fix:** Guard `native_unwind_info(false)` with `#[cfg(not(windows))]` so Wasmtime SEH unwind tables remain enabled on Windows builds.
