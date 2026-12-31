@@ -67,7 +67,3 @@ Cold boots take ~185–315 ms. When running multiple agent steps or candidate fi
 ## 5. When NOT to Use `unkernel-rs`
 
 Guest userspace executes `aarch64` binaries via Cranelift JIT. Do **not** use `unkernel-rs` for heavy native builds (large `cargo build`, webpack bundles, C++ compiles) or GPU compute — use native OS sandboxing (Landlock / `pkgjail`) or `/dev/kvm` microVMs for compute-heavy builds.
-
-## 6. Keeping Repo Docs & This Skill in Sync
-
-When adding or modifying CLI subcommands/flags (`src/main.rs`), MCP tools (`src/mcp.rs`), Python bindings (`bindings/python/`), or UniFFI Kotlin/Swift APIs (`bindings/uniffi/`), update `docs/cli.md`, `docs/python.md`, `docs/android-and-mobile.md`, `llms.txt`, and this `SKILL.md` in the same PR.
