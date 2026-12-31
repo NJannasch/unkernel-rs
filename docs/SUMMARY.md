@@ -2,9 +2,16 @@
 
 [Overview](index.md)
 
-# Guides & References
+# Examples
 
-- [General Examples](examples.md)
+- [Examples Overview](examples.md)
+  - [CLI Examples](examples-cli.md)
+  - [Python Examples](examples-python.md)
+  - [Rust Examples](examples-rust.md)
+  - [Android, Kotlin & Swift](examples-mobile.md)
+
+# References
+
 - [CLI Reference](cli.md)
 - [Python Bindings](python.md)
-- [Android, Kotlin & Swift](android-and-mobile.md)
+- [Android, Kotlin & Swift Guide](android-and-mobile.md)
