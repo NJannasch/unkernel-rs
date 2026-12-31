@@ -1096,7 +1096,11 @@ fn cmd_cache_status(cache_dir: Option<PathBuf>, json: bool) -> Result<i32> {
     }
 
     writeln!(out, "Cache directory {}", cache_root.display())?;
-    writeln!(out, "\n{:<10} {:>8} {:>12}", "CATEGORY", "FILES", "SIZE (MiB)")?;
+    writeln!(
+        out,
+        "\n{:<10} {:>8} {:>12}",
+        "CATEGORY", "FILES", "SIZE (MiB)"
+    )?;
     for k in ["distro", "oci", "kernel", "cwasm"] {
         let (n, b) = counts[k];
         writeln!(out, "{k:<10} {n:>8} {:>12.2}", b as f64 / 1_048_576.0)?;

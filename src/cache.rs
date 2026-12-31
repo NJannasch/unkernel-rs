@@ -349,7 +349,11 @@ fn classify_release_file(path: &Path) -> Option<CacheKind> {
     }
 }
 
-fn collect_oci_files(dir: &Path, out: &mut Vec<CacheEntry>, dirs_to_prune: &mut Vec<PathBuf>) -> Result<()> {
+fn collect_oci_files(
+    dir: &Path,
+    out: &mut Vec<CacheEntry>,
+    dirs_to_prune: &mut Vec<PathBuf>,
+) -> Result<()> {
     let meta = match fs::symlink_metadata(dir) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
@@ -1304,7 +1308,8 @@ mod tests {
     }
 
     #[test]
-    fn clear_cache_defaults_to_downloaded_images_and_preserves_snapshots_and_symlinks() -> Result<()> {
+    fn clear_cache_defaults_to_downloaded_images_and_preserves_snapshots_and_symlinks() -> Result<()>
+    {
         let root = tempfile::tempdir()?;
         let vdir = root.path().join("v0.1.5");
         let ocidir = root.path().join("oci-v2");
