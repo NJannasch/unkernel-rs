@@ -1,6 +1,5 @@
 plugins {
-    id("com.android.library") version "8.9.0"
-    id("org.jetbrains.kotlin.android") version "2.1.20"
+    id("com.android.library")
 }
 
 android {
@@ -17,10 +16,6 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
-        jvmTarget = "17"
-    }
-
     packaging {
         jniLibs {
             useLegacyPackaging = false
@@ -31,4 +26,6 @@ android {
 dependencies {
     // JNA runtime required by UniFFI Kotlin bindings on Android
     api("net.java.dev.jna:jna:5.17.0@aar")
+    // Required by UniFFI's generated @RequiresApi(Build.VERSION_CODES.O) cleaner
+    implementation("androidx.annotation:annotation:1.8.1")
 }

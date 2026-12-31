@@ -28,8 +28,24 @@ cargo add unkernel-rs
 **Android / Termux (experimental, no root required):**
 - Download the precompiled `aarch64-linux-android` CLI archive from [GitHub Releases](https://github.com/NJannasch/unkernel-rs/releases), or build inside [Termux](https://termux.dev/en/) with `pkg install rust clang && cargo install unkernel-rs`.
 - For Python on Android (Python 3.13+ / PEP 738), `pip install unkernel-rs` installs prebuilt `android_24_arm64_v8a` / `android_24_x86_64` wheels.
-- To embed `unkernel-rs` directly inside an Android APK (`untrusted_app` SELinux sandbox, 16 KiB aligned, ~750 ms warm boot on Android 16), see [`examples/android-app/`](examples/android-app/) or the UniFFI **Kotlin (Android) & Swift** bindings in [`bindings/uniffi/`](bindings/uniffi/).
+- To embed `unkernel-rs` directly inside an Android APK (`untrusted_app` SELinux sandbox, 16 KiB aligned, ~550–750 ms warm boot on Android 16), see the interactive Material 3 UniFFI Kotlin app in [`examples/android-kotlin/`](examples/android-kotlin/), the minimal raw-JNI demo in [`examples/android-app/`](examples/android-app/), or the UniFFI **Kotlin (Android) & Swift** bindings in [`bindings/uniffi/`](bindings/uniffi/) (including [`bindings/uniffi/examples/swift-cli/`](bindings/uniffi/examples/swift-cli/)).
 - Host Linux Landlock (`--sandbox`) is automatically skipped on Android; instead of running `dockerd` inside the guest, pull and run OCI/Docker Hub images directly with `unkernel-rs exec --net --image alpine:3.21 -- sh`.
+
+<details>
+<summary><strong>Why native <code>unkernel-rs</code> on Android instead of Wasm in a browser?</strong></summary>
+
+Use **browser Wasm** for zero-install demos, docs, or throwaway playgrounds where sending a URL beats everything else. Use **native `unkernel-rs` on Android** when building a native app, on-device AI agent sandbox, offline dev tool, or Termux/Python workflow that hits browser platform limits:
+
+| Capability | Wasm in Android Browser *(Chrome / WebView)* | Native `unkernel-rs` on Android *(APK / Termux / Python)* |
+| --- | --- | --- |
+| **Networking** | No raw TCP/UDP/DNS; blocked by CORS — requires a remote WebSocket/VPN relay server. | **Direct OS sockets:** air-gapped by default, opt-in `--allow-host` HTTPS, `--sinkhole`, and direct OCI/Docker Hub pulls with **zero relay server**. |
+| **Local files & `:cow`** | Android Chrome lacks `showDirectoryPicker()`; files live in evictable OPFS storage. | Mounts real app/Termux folders over **9P2000.L `:cow`** with unified patch preview (`workspaceDiff` / `commit` / `discard`). |
+| **JSPI & compatibility** | Browser `unkernel` requires **JSPI + `SharedArrayBuffer` (COOP/COEP)** — flaky or missing in Android WebView, Firefox, and older Chromium. | **Zero JSPI, zero browser headers.** Native `wasmtime` SMP host runs identically across Android API 24–36 (`arm64-v8a` / `x86_64`). |
+| **Startup, RAM & lifecycle** | Re-JITs on reload; heavy V8/Chromium RSS; Android aggressively kills background tabs. | **HMAC-signed `.cwasm` AOT cache** on disk (**~550 ms warm boot**) and survives app switches in a foreground service or Termux. |
+| **Security & agent hooks** | Browser JS lacks OS-level syscall interception outside the tab or Android Keystore separation. | Native **Freeze-on-Ask** (`AlertDialog` halting the guest kernel mid-syscall), **SharedMemory VMI**, host-side secret injection, live `fork()`, and portable **`KWSNAP1`** checkpoints across phone and desktop. |
+| **Distribution** | **Wins here:** open a link with zero install and no store review. | Ships via APK, Termux binary, or Python wheel (Play Store apps executing downloaded payloads require store policy compliance). |
+
+</details>
 
 ---
 
@@ -111,6 +127,8 @@ fn main() -> wasmtime::Result<()> {
     Ok(())
 }
 ```
+
+See [`examples/cow_diff.rs`](examples/cow_diff.rs), [`examples/freeze_on_ask.rs`](examples/freeze_on_ask.rs), [`examples/fork_counterfactual.rs`](examples/fork_counterfactual.rs), and [`examples/python_warm_snapshot.rs`](examples/python_warm_snapshot.rs) for runnable `cargo run --release --example <name>` quickstarts.
 
 ### CLI & MCP (`unkernel-rs`)
 
