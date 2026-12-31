@@ -15,23 +15,23 @@ uniffi::setup_scaffolding!();
 /// Errors returned across the UniFFI boundary to Kotlin and Swift callers.
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum UnkernelError {
-    #[error("configuration error: {message}")]
-    Config { message: String },
-    #[error("runtime error: {message}")]
-    Runtime { message: String },
+    #[error("configuration error: {detail}")]
+    Config { detail: String },
+    #[error("runtime error: {detail}")]
+    Runtime { detail: String },
     #[error("VM has already been closed")]
     Closed,
 }
 
 fn cfg_err(e: impl std::fmt::Display) -> UnkernelError {
     UnkernelError::Config {
-        message: format!("{e:#}"),
+        detail: format!("{e:#}"),
     }
 }
 
 fn rt_err(e: impl std::fmt::Display) -> UnkernelError {
     UnkernelError::Runtime {
-        message: format!("{e:#}"),
+        detail: format!("{e:#}"),
     }
 }
 
@@ -555,7 +555,10 @@ impl UnkernelVm {
     }
 
     /// Shut down the VM and release guest memory immediately (idempotent).
-    pub fn close(&self) {
+    ///
+    /// Note: Kotlin's generated `UnkernelVm` also implements `AutoCloseable` (`use { ... }` /
+    /// `close()`), so this explicit method is named `shutdown` to avoid overloading `close()`.
+    pub fn shutdown(&self) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.take();
         }
@@ -715,7 +718,7 @@ mod tests {
             "staged\n"
         );
 
-        vm.close();
+        vm.shutdown();
         assert!(matches!(
             vm.shell("true".to_string(), None, None),
             Err(UnkernelError::Closed)
@@ -747,14 +750,14 @@ mod tests {
             .shell("cat /tmp/s.txt".to_string(), None, Some(15_000))
             .unwrap();
         assert_eq!(f_res.stdout_text.trim(), "ready");
-        forked.close();
+        forked.shutdown();
 
         // 2. Portable KWSNAP1 round-trip with :cow mount attached on restore
         let snap = vm.ram_snapshot().unwrap();
         assert!(snap.saved_bytes() > 0);
         let kwsnap_path = tmp.path().join("warm.kwsnap");
         snap.save_kwsnap(kwsnap_path.display().to_string()).unwrap();
-        vm.close();
+        vm.shutdown();
 
         let reloaded = UnkernelRamSnapshot::load(kwsnap_path.display().to_string()).unwrap();
         let mut restore = default_restore_config();
@@ -769,6 +772,6 @@ mod tests {
             .unwrap();
         assert!(r_res.stdout_text.contains("ready"));
         assert!(r_res.stdout_text.contains("from-host"));
-        restored.close();
+        restored.shutdown();
     }
 }

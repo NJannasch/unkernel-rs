@@ -16,6 +16,14 @@ bindings/uniffi/android/src/main/jniLibs
 bindings/uniffi/android/src/main/kotlin
 bindings/uniffi/swift/Sources
 bindings/uniffi/swift/.build
+examples/android-app/build
+examples/android-app/dist
+examples/android-app/rust/target
+examples/android-kotlin/.gradle
+examples/android-kotlin/build
+examples/android-kotlin/app/build
+examples/android-kotlin/local.properties
+examples/android-kotlin/dist
 **/*.rs.bk
 *.cwasm
 *.wasm

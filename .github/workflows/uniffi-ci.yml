@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - "bindings/uniffi/**"
+      - "examples/android-kotlin/**"
       - "src/**"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -12,6 +13,7 @@ on:
   pull_request:
     paths:
       - "bindings/uniffi/**"
+      - "examples/android-kotlin/**"
       - "src/**"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -108,6 +110,18 @@ jobs:
           cp -R bindings/uniffi/android/* "dist/${STAGE}/"
           cp bindings/uniffi/README.md LICENSE-MIT LICENSE-APACHE "dist/${STAGE}/"
           (cd dist && tar -czf "${STAGE}.tar.gz" "${STAGE}" && sha256sum "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256")
+      - name: Set up JDK 17 for Kotlin/Android compilation check
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Set up Gradle 9.1.0
+        uses: gradle/actions/setup-gradle@48b5f213c81028ace310571dc5ec0fbbca0b2947 # v4
+        with:
+          gradle-version: "9.1.0"
+      - name: Compile UniFFI Kotlin module & Unkernel Pocket example APK
+        working-directory: examples/android-kotlin
+        run: ./build-apk.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: uniffi-android
@@ -134,9 +148,11 @@ jobs:
       - name: Build macOS library & generate Swift bindings
         working-directory: bindings/uniffi
         run: ./scripts/build-swift.sh
-      - name: Verify generated Swift syntax
+      - name: Verify generated Swift syntax & example CLI
         working-directory: bindings/uniffi
-        run: swiftc -parse swift/Sources/Unkernel/UnkernelFFI.swift
+        run: |
+          swiftc -parse swift/Sources/Unkernel/UnkernelFFI.swift
+          swiftc -parse examples/swift-cli/Sources/UnkernelSwiftExample/main.swift
       - name: Package Swift UniFFI bundle archive
         shell: bash
         run: |

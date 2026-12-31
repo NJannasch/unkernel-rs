@@ -10,7 +10,7 @@ repository = "https://github.com/NJannasch/unkernel-rs"
 readme = "README.md"
 keywords = ["wasm", "wasmtime", "linux", "sandbox", "unkernel"]
 categories = ["virtualization", "wasm", "command-line-utilities"]
-exclude = ["bindings/", "examples/android-app/"]
+exclude = ["bindings/", "examples/android-app/", "examples/android-kotlin/"]
 
 [lib]
 name = "unkernel_rs"

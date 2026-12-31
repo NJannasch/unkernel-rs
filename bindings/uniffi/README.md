@@ -31,7 +31,6 @@ val homeDir = File(context.filesDir, "uk-home").apply {
 
 val opts = defaultVmOptions().copy(
     homeDir = homeDir.absolutePath,
-    cacheDir = File(context.filesDir, "uk-cache").absolutePath,
     mounts = listOf("${File(context.filesDir, "work").absolutePath}:/work:cow"),
     net = true,
     allowHosts = listOf("api.github.com"),
@@ -57,10 +56,11 @@ try {
     println(vm.workspaceDiff("/work").unifiedDiff)
 
     // Fork a live branch (~40 ms) or save a portable KWSNAP1 checkpoint
-    val branch = vm.fork(null)
-    println(branch.shell("cat /work/out.txt", null, 15_000u).stdoutText)
-    branch.close()
+    val branch = vm.fork(defaultRestoreConfig().copy(mounts = emptyList()))
+    println(branch.shell("uname -a", null, 15_000u).stdoutText)
+    branch.shutdown()
 } finally {
+    vm.shutdown()
     vm.close()
 }
 ```
@@ -87,7 +87,7 @@ var opts = defaultVmOptions()
 opts.mounts = ["./repo:/work:cow"]
 
 let vm = try UnkernelVm.boot(options: opts, approval: nil, audit: nil)
-defer { vm.close() }
+defer { vm.shutdown() }
 
 let res = try vm.shell(script: "uname -a && echo hi > /work/out.txt", user: nil, timeoutMs: 15_000)
 print(res.stdoutText)

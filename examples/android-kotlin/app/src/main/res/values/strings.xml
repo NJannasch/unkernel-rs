@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Unkernel Pocket</string>
+    <string name="subtitle">Sandboxed Linux 7.x micro-VM via UniFFI Kotlin</string>
+    <string name="cmd_hint">uname -a &amp;&amp; ls -la /work</string>
+</resources>
