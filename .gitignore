@@ -29,3 +29,5 @@ examples/android-kotlin/dist
 *.wasm
 *.erofs
 .DS_Store
+
+/book

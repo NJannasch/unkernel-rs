@@ -1,0 +1,20 @@
+[book]
+title = "unkernel-rs Documentation"
+description = "Embeddable Linux 7.x micro-VM sandbox for CLI, Python, Rust, Kotlin/Android, Swift, and MCP agents."
+authors = ["Nils Jannasch"]
+language = "en"
+src = "docs"
+
+[build]
+build-dir = "book"
+
+[output.html]
+default-theme = "light"
+preferred-dark-theme = "navy"
+git-repository-url = "https://github.com/NJannasch/unkernel-rs"
+edit-url-template = "https://github.com/NJannasch/unkernel-rs/edit/main/{path}"
+site-url = "/unkernel-rs/"
+no-section-label = true
+
+[output.html.search]
+enable = true
