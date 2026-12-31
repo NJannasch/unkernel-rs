@@ -14,6 +14,8 @@ Boot a disposable Linux VM in **~185 ms** (**~51 MiB RAM**), mount your repo in 
 
 Engineering write-ups: [Linux VM in `pip install`](https://njannasch.dev/blog/linux-vm-in-pip-install-unkernel-rs/) · [Quickstart Snippet](https://njannasch.dev/snippets/unkernel-rs-quickstart/) · [Linux AI Agent Sandboxing Guide](https://njannasch.dev/guides/sandboxing-ai-agents-linux/).
 
+Reference docs: [`docs/`](docs/index.md) · [`docs/cli.md`](docs/cli.md) (CLI & cache/storage) · [`docs/python.md`](docs/python.md) (Python API) · [`docs/android-and-mobile.md`](docs/android-and-mobile.md) (Android, Termux, Kotlin & Swift) · [`llms.txt`](llms.txt).
+
 ### Install
 
 ```bash

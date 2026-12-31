@@ -98,11 +98,15 @@ with unkernel_rs.RamSnapshot.load("warm.kwsnap").restore(sinkhole=True) as isola
 }
 ```
 
-MCP tools include: `vm_exec`, `vm_diff` (`unified: true` for patches), `vm_read_file`, `vm_commit`, `vm_discard`, `vm_snapshot`, `vm_branch_exec`, `vm_ram_snapshot`, `vm_diff_ram`, `vm_procs`.
+MCP tools include: `vm_exec`, `vm_snapshot`, `vm_save_snapshot`, `vm_load_snapshot`, `vm_branch_exec`, `vm_diff` (`unified: true` for patches), `vm_read_file`, `vm_commit`, `vm_discard`, `vm_ram_snapshot`, `vm_diff_ram`, and `vm_inspect`.
 
 ## Key Files
 
-- `README.md`: Full CLI, Rust, Python, and NDJSON `serve` reference
+- `docs/index.md`: Documentation hub (CLI, Python, Android/Kotlin/Swift, Rust)
+- `docs/cli.md`: Complete CLI subcommands, flags, NDJSON `serve` protocol, and cache/storage reference
+- `docs/python.md`: Complete Python bindings (`import unkernel_rs`) API reference
+- `docs/android-and-mobile.md`: Android (Termux, PEP 738 Python, Kotlin APK) & Swift (UniFFI) reference
+- `README.md`: Overview, quickstarts, Rust/Python/Android examples, and architecture
 - `SECURITY.md`: 3-ring threat model (Landlock -> Wasmtime/VMI -> Guest Linux) and TCB
 - `skills/unkernel-rs/SKILL.md`: Agent skill definition for coding agents
 - `bindings/python/examples/agent_cow_fork.py`: Counterfactual agent branching in Python

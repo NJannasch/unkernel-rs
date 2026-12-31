@@ -5,7 +5,12 @@ description: Run untrusted Linux commands, AI-agent code execution, Copy-on-Writ
 
 # Using `unkernel-rs` Safely and Effectively
 
-`unkernel-rs` boots a real Linux 7.x micro-VM inside Wasmtime across Linux, macOS, and Windows with **zero Docker, zero KVM, and zero root**.
+`unkernel-rs` boots a real Linux 7.x micro-VM inside Wasmtime across Linux, macOS, Windows, and Android (experimental) with **zero Docker, zero KVM, and zero root**.
+
+Full reference docs live in [`docs/index.md`](../../docs/index.md):
+- [`docs/cli.md`](../../docs/cli.md) — every CLI subcommand, flag, NDJSON `serve` field, MCP tool, and cache/storage rule
+- [`docs/python.md`](../../docs/python.md) — complete `import unkernel_rs` Python API and `unkernel-mcp`
+- [`docs/android-and-mobile.md`](../../docs/android-and-mobile.md) — Termux CLI, PEP 738 Python wheels, and UniFFI Kotlin/Swift bindings
 
 ## 1. Check Readiness First
 
@@ -16,6 +21,17 @@ unkernel-rs doctor --json
 ```
 
 If `ready_offline` is `false`, run `unkernel-rs fetch` once to download and SHA-256-verify the pinned kernel and Alpine rootfs.
+
+To inspect or reclaim disk space (especially on Android/Termux):
+
+```bash
+unkernel-rs cache status
+unkernel-rs cache clear --dry-run   # previews downloaded distro + OCI images to remove
+unkernel-rs cache clear             # removes distro + OCI images; preserves compiled .cwasm & snapshots/
+unkernel-rs cache clear --all       # also clears kernel bundles and .cwasm caches (still preserves snapshots/)
+```
+
+When booting Debian (`--distro debian`) or running package managers/heavier tools, raise guest RAM above the 128 MiB default (e.g. `--mem 512`) and use `--timeout-ms` on long `exec` commands. For dynamic persistent storage, `--disk <path>` creates a sparse 4 GiB `ext4` image on sparse-supporting filesystems, and `-m HOST:GUEST:rw` grows with host free space.
 
 ## 2. Default to Safe Draft-Mode (`:cow`) + Air-Gapped Execution
 
@@ -46,6 +62,7 @@ Cold boots take ~185–315 ms. When running multiple agent steps or candidate fi
 - **Never pass real API keys in guest `--env`:** Use `--secret GITHUB_TOKEN@api.github.com` so the guest only sees an opaque `UK_SECRET_*` placeholder while the host injects the real value strictly on allowed HTTPS hosts and scrubs it from responses.
 - **Untrusted URLs/malware:** Use `--sinkhole --time-warp --audit` to trap all HTTP/HTTPS locally with `200 OK` and zero egress.
 - **Third-party MCP servers:** Wrap `npx`/`uvx` servers with `unkernel-rs wrap-mcp --mount ./repo:/work:cow --allow-host <host> -- <cmd>`.
+- **Built-in MCP server (`unkernel-rs mcp` / `unkernel-mcp`):** Exposes `vm_exec`, `vm_snapshot`, `vm_save_snapshot`, `vm_load_snapshot`, `vm_branch_exec`, `vm_diff`, `vm_read_file`, `vm_commit`, `vm_discard`, `vm_ram_snapshot`, `vm_diff_ram`, and `vm_inspect`.
 
 ## 5. When NOT to Use `unkernel-rs`
 
