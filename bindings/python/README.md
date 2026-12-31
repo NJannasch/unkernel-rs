@@ -4,6 +4,8 @@ Embeddable **Linux 7.x micro-VM sandbox** running inside WebAssembly (`wasmtime`
 
 Powered by [`unkernel-rs`](https://github.com/NJannasch/unkernel-rs) and [`pithings/unkernel`](https://github.com/pithings/unkernel).
 
+Full documentation: **[njannasch.github.io/unkernel-rs](https://njannasch.github.io/unkernel-rs/)** ([Python API Reference](https://njannasch.github.io/unkernel-rs/python.html) · [Examples](https://njannasch.github.io/unkernel-rs/examples.html) · [CLI](https://njannasch.github.io/unkernel-rs/cli.html)).
+
 ## Install
 
 ```bash

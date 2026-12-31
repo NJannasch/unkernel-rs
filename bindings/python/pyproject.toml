@@ -32,6 +32,7 @@ unkernel-mcp = "unkernel_rs.mcp:main"
 
 [project.urls]
 Homepage = "https://github.com/NJannasch/unkernel-rs"
+Documentation = "https://njannasch.github.io/unkernel-rs/"
 Repository = "https://github.com/NJannasch/unkernel-rs"
 Issues = "https://github.com/NJannasch/unkernel-rs/issues"
 

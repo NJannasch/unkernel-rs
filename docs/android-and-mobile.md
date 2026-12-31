@@ -10,9 +10,9 @@ Easy-to-digest guide for running Linux 7.x micro-VMs on **Android** (no root req
 | --- | --- | --- |
 | Interactive Linux terminal & scripts on Android | **Termux CLI** (`aarch64-linux-android`) | [GitHub Releases](https://github.com/NJannasch/unkernel-rs/releases) or `cargo install unkernel-rs` |
 | Python scripts / AI agents on Android 3.13+ | **PEP 738 Python Wheel** (`pip install unkernel-rs`) | `android_24_arm64_v8a` / `android_24_x86_64` |
-| Native Android APK (Kotlin / Jetpack Compose) | **UniFFI Kotlin Bindings** (`dev.unkernel.uniffi`) | [`bindings/uniffi/`](../bindings/uniffi/) · [`examples/android-kotlin/`](../examples/android-kotlin/) |
-| Minimal C/JNI Android embedding | **Raw JNI Example** | [`examples/android-app/`](../examples/android-app/) |
-| macOS / iOS native app or CLI | **UniFFI Swift Bindings** (`Unkernel`) | [`bindings/uniffi/swift/`](../bindings/uniffi/swift/) · [`bindings/uniffi/examples/swift-cli/`](../bindings/uniffi/examples/swift-cli/) |
+| Native Android APK (Kotlin / Jetpack Compose) | **UniFFI Kotlin Bindings** (`dev.unkernel.uniffi`) | [`bindings/uniffi/`](https://github.com/NJannasch/unkernel-rs/tree/main/bindings/uniffi) · [`examples/android-kotlin/`](https://github.com/NJannasch/unkernel-rs/tree/main/examples/android-kotlin) |
+| Minimal C/JNI Android embedding | **Raw JNI Example** | [`examples/android-app/`](https://github.com/NJannasch/unkernel-rs/tree/main/examples/android-app) |
+| macOS / iOS native app or CLI | **UniFFI Swift Bindings** (`Unkernel`) | [`bindings/uniffi/swift/`](https://github.com/NJannasch/unkernel-rs/tree/main/bindings/uniffi/swift) · [`bindings/uniffi/examples/swift-cli/`](https://github.com/NJannasch/unkernel-rs/tree/main/bindings/uniffi/examples/swift-cli) |
 
 ---
 
@@ -55,7 +55,7 @@ For Python 3.13+ PEP 738 Android runtimes, `pip install unkernel-rs` ships prebu
 
 ## 3. Kotlin (Android APK) via UniFFI
 
-The [`bindings/uniffi/`](../bindings/uniffi/) crate exposes idiomatic Kotlin bindings (`dev.unkernel.uniffi`) generated with UniFFI 0.33, plus a complete Material 3 APK example in [`examples/android-kotlin/`](../examples/android-kotlin/).
+The [`bindings/uniffi/`](https://github.com/NJannasch/unkernel-rs/tree/main/bindings/uniffi) crate exposes idiomatic Kotlin bindings (`dev.unkernel.uniffi`) generated with UniFFI 0.33, plus a complete Material 3 APK example in [`examples/android-kotlin/`](https://github.com/NJannasch/unkernel-rs/tree/main/examples/android-kotlin).
 
 ### Key Android Requirement: Private `0700` `homeDir`
 

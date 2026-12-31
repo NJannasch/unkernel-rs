@@ -2,6 +2,7 @@
 
 [![Crates.io](https://img.shields.io/crates/v/unkernel-rs.svg)](https://crates.io/crates/unkernel-rs)
 [![PyPI](https://img.shields.io/pypi/v/unkernel-rs.svg)](https://pypi.org/project/unkernel-rs/)
+[![Docs](https://img.shields.io/badge/docs-github%20pages-2563eb)](https://njannasch.github.io/unkernel-rs/)
 [![Docs.rs](https://docs.rs/unkernel-rs/badge.svg)](https://docs.rs/unkernel-rs)
 [![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg)](LICENSE-MIT)
 [![Blog](https://img.shields.io/badge/deep%20dive-njannasch.dev-10b981)](https://njannasch.dev/blog/linux-vm-in-pip-install-unkernel-rs/)
@@ -14,7 +15,7 @@ Boot a disposable Linux VM in **~185 ms** (**~51 MiB RAM**), mount your repo in 
 
 Engineering write-ups: [Linux VM in `pip install`](https://njannasch.dev/blog/linux-vm-in-pip-install-unkernel-rs/) · [Quickstart Snippet](https://njannasch.dev/snippets/unkernel-rs-quickstart/) · [Linux AI Agent Sandboxing Guide](https://njannasch.dev/guides/sandboxing-ai-agents-linux/).
 
-Reference docs: [`docs/`](docs/index.md) · [`docs/cli.md`](docs/cli.md) (CLI & cache/storage) · [`docs/python.md`](docs/python.md) (Python API) · [`docs/android-and-mobile.md`](docs/android-and-mobile.md) (Android, Termux, Kotlin & Swift) · [`llms.txt`](llms.txt).
+Reference docs: **[Live Docs](https://njannasch.github.io/unkernel-rs/)** · [`examples`](docs/examples.md) (CLI, Rust, Python & Android) · [`cli`](docs/cli.md) · [`python`](docs/python.md) · [`android-and-mobile`](docs/android-and-mobile.md) · [`llms.txt`](llms.txt).
 
 ### Install
 

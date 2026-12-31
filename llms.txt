@@ -3,6 +3,7 @@
 > Embeddable Linux 7.x micro-VM sandbox for AI agents, Python, Rust, and CLI — zero Docker, zero KVM, zero root, zero Node.js (powered by Wasmtime + `pithings/unkernel`).
 
 - Repository: https://github.com/NJannasch/unkernel-rs
+- Documentation: https://njannasch.github.io/unkernel-rs/
 - Crates.io: https://crates.io/crates/unkernel-rs
 - PyPI: https://pypi.org/project/unkernel-rs/
 - Docs.rs: https://docs.rs/unkernel-rs
@@ -102,7 +103,8 @@ MCP tools include: `vm_exec`, `vm_snapshot`, `vm_save_snapshot`, `vm_load_snapsh
 
 ## Key Files
 
-- `docs/index.md`: Documentation hub (CLI, Python, Android/Kotlin/Swift, Rust)
+- `docs/index.md`: Documentation hub (https://njannasch.github.io/unkernel-rs/)
+- `docs/examples.md`: Copy-pasteable recipes for CLI, Rust, Python, and Android (Termux + Kotlin)
 - `docs/cli.md`: Complete CLI subcommands, flags, NDJSON `serve` protocol, and cache/storage reference
 - `docs/python.md`: Complete Python bindings (`import unkernel_rs`) API reference
 - `docs/android-and-mobile.md`: Android (Termux, PEP 738 Python, Kotlin APK) & Swift (UniFFI) reference
