@@ -31,6 +31,10 @@ jobs:
             target: x86_64-unknown-linux-gnu
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+          - os: ubuntu-latest
+            target: aarch64-linux-android
+          - os: ubuntu-latest
+            target: x86_64-linux-android
           - os: macos-latest
             target: aarch64-apple-darwin
           - os: windows-latest
@@ -42,7 +46,34 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: ${{ matrix.target }}
+      - name: Configure Android NDK toolchain
+        if: endsWith(matrix.target, '-android')
+        shell: bash
+        run: |
+          set -euo pipefail
+          NDK_ROOT="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "${NDK_ROOT}" ] && [ -n "${ANDROID_HOME:-}" ] && [ -d "${ANDROID_HOME}/ndk" ]; then
+            NDK_ROOT="$(ls -d "${ANDROID_HOME}"/ndk/* | sort -V | tail -n 1)"
+          fi
+          if [ -z "${NDK_ROOT}" ] || [ ! -d "${NDK_ROOT}" ]; then
+            echo "Android NDK not found on runner" >&2
+            exit 1
+          fi
+          API_LEVEL=24
+          TOOLCHAIN="${NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64"
+          CC_BIN="${TOOLCHAIN}/bin/${TARGET}${API_LEVEL}-clang"
+          TARGET_UPPER="$(echo "${TARGET}" | tr '[:lower:]-' '[:upper:]_')"
+          TARGET_LOWER="$(echo "${TARGET}" | tr '-' '_')"
+          {
+            echo "ANDROID_API_LEVEL=${API_LEVEL}"
+            echo "CARGO_TARGET_${TARGET_UPPER}_LINKER=${CC_BIN}"
+            echo "CARGO_TARGET_${TARGET_UPPER}_RUSTFLAGS=-C link-arg=-Wl,-z,max-page-size=16384"
+            echo "CC_${TARGET_LOWER}=${CC_BIN}"
+            echo "AR_${TARGET_LOWER}=${TOOLCHAIN}/bin/llvm-ar"
+            echo "RANLIB_${TARGET_LOWER}=${TOOLCHAIN}/bin/llvm-ranlib"
+          } >> "${GITHUB_ENV}"
       - name: Run unit tests
+        if: ${{ !endsWith(matrix.target, '-android') }}
         shell: bash
         run: cargo test --release --locked --lib --target "$TARGET"
       - name: Build release binary

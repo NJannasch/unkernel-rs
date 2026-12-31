@@ -6,22 +6,29 @@
 [![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg)](LICENSE-MIT)
 [![Blog](https://img.shields.io/badge/deep%20dive-njannasch.dev-10b981)](https://njannasch.dev/blog/linux-vm-in-pip-install-unkernel-rs/)
 
-**Embeddable Linux 7.x micro-VMs for Python, Rust, CLI, and AI Agents (MCP)** — hosting [`pithings/unkernel`](https://github.com/pithings/unkernel) directly on **`wasmtime`** across **Linux, macOS, and Windows** with **zero Docker, zero KVM, zero WSL2, zero Node.js, and zero root**.
+**Embeddable Linux 7.x micro-VMs for Python, Rust, CLI, and AI Agents (MCP)** — hosting [`pithings/unkernel`](https://github.com/pithings/unkernel) directly on **`wasmtime`** across **Linux, macOS, Windows, and Android (experimental)** with **zero Docker, zero KVM, zero WSL2, zero Node.js, and zero root**.
 
 Boot a disposable Linux VM in **~185 ms** (**~51 MiB RAM**), mount your repo in draft mode (`:cow`), pull Docker images without a daemon, wrap untrusted MCP servers, or freeze the entire guest OS before `.env` leaves disk.
+
+> **Air-gapped by default:** Every VM boots with **no outbound network access** until you explicitly enable networking — pass `--net` (or `--allow-host <domain>`) in the CLI, `net=True` (or `allow_hosts=[...]`) in Python, or `NetConfig` in Rust.
 
 Engineering write-ups: [Linux VM in `pip install`](https://njannasch.dev/blog/linux-vm-in-pip-install-unkernel-rs/) · [Quickstart Snippet](https://njannasch.dev/snippets/unkernel-rs-quickstart/) · [Linux AI Agent Sandboxing Guide](https://njannasch.dev/guides/sandboxing-ai-agents-linux/).
 
 ### Install
 
 ```bash
-# Python (Linux x86_64/aarch64, macOS arm64, Windows x64 — Python 3.9+)
+# Python (Linux x86_64/aarch64, macOS arm64, Windows x64, Android arm64/x86_64 PEP 738 — Python 3.9+)
 pip install unkernel-rs
 
 # Rust CLI & library
 cargo install unkernel-rs
 cargo add unkernel-rs
 ```
+
+**Android / Termux (experimental, no root required):**
+- Download the precompiled `aarch64-linux-android` CLI archive from [GitHub Releases](https://github.com/NJannasch/unkernel-rs/releases), or build inside [Termux](https://termux.dev/en/) with `pkg install rust clang && cargo install unkernel-rs`.
+- For Python on Android (Python 3.13+ / PEP 738), `pip install unkernel-rs` installs prebuilt `android_24_arm64_v8a` / `android_24_x86_64` wheels.
+- Host Linux Landlock (`--sandbox`) is automatically skipped on Android; instead of running `dockerd` inside the guest, pull and run OCI/Docker Hub images directly with `unkernel-rs exec --net --image alpine:3.21 -- sh`.
 
 ---
 
