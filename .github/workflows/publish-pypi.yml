@@ -80,6 +80,37 @@ jobs:
           name: wheels-windows-x64
           path: bindings/python/dist
 
+  android:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64_v8a
+            rust_target: aarch64-linux-android
+          - arch: x86_64
+            rust_target: x86_64-linux-android
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.release.tag_name || github.ref }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: ${{ matrix.rust_target }}
+      - name: Build Android PEP 738 wheel (${{ matrix.arch }})
+        uses: pypa/cibuildwheel@c00fd09edf27d24e38c7ca523f71e198115bee93 # v4.4.0
+        with:
+          package-dir: bindings/python
+          output-dir: bindings/python/dist
+          only: cp313-android_${{ matrix.arch }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: wheels-android-${{ matrix.arch }}
+          path: bindings/python/dist
+
   python-tests:
     name: Test release wheel (${{ matrix.artifact }})
     needs: [linux, macos, windows]
@@ -116,7 +147,7 @@ jobs:
 
   publish:
     name: Upload to PyPI
-    needs: [linux, macos, windows, python-tests]
+    needs: [linux, macos, windows, android, python-tests]
     if: >-
       (github.event_name == 'release' && !github.event.release.draft && !github.event.release.prerelease && startsWith(github.event.release.tag_name, 'v')) ||
       (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/v'))

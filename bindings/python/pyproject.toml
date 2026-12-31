@@ -1,10 +1,10 @@
 [build-system]
-requires = ["maturin>=1.7,<2.0"]
+requires = ["maturin>=1.11,<2.0"]
 build-backend = "maturin"
 
 [project]
 name = "unkernel-rs"
-version = "0.17.1"
+version = "0.17.2"
 description = "Embeddable Linux 7.x micro-VM sandbox on WebAssembly (Wasmtime) — zero Docker, zero KVM, zero root, with CoW branching, Freeze-on-Ask, and Level-3 VMI TLS inspection"
 readme = "README.md"
 license = { text = "MIT OR Apache-2.0" }
@@ -41,3 +41,10 @@ module-name = "unkernel_rs._native"
 manifest-path = "Cargo.toml"
 bindings = "pyo3"
 strip = true
+
+[tool.cibuildwheel.android]
+build-frontend = "build"
+config-settings = "build-args=--locked"
+environment = { ANDROID_API_LEVEL = "24" }
+# auditwheel's Android LIBPYTHON_RE matches libpython3.<minor>.so but not the abi3 stub libpython3.so.
+repair-wheel-command = "auditwheel repair --ldpaths {ldpaths} --exclude libpython3.so -w {dest_dir} {wheel}"

@@ -10,6 +10,10 @@ Powered by [`unkernel-rs`](https://github.com/NJannasch/unkernel-rs) and [`pithi
 pip install unkernel-rs
 ```
 
+> **Air-gapped by default:** Every VM starts with **zero outbound network access** until you explicitly pass `net=True` or `allow_hosts=[...]`.
+
+Prebuilt wheels ship for Linux (`x86_64`/`aarch64`), macOS (`arm64`), Windows (`x64`), and Android (`android_24_arm64_v8a` / `android_24_x86_64`, PEP 738 / Python 3.13+, experimental).
+
 On first boot, `unkernel-rs` downloads and SHA-256-verifies the pinned `unkernel.wasm` + `alpine.erofs` (~26 MB) into your local cache and AOT-compiles a `.cwasm` image for ~1s warm boots.
 
 ## Quickstart
