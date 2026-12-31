@@ -1,0 +1,177 @@
+name: UniFFI CI (Kotlin & Swift)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "bindings/uniffi/**"
+      - "src/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/uniffi-ci.yml"
+  pull_request:
+    paths:
+      - "bindings/uniffi/**"
+      - "src/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/uniffi-ci.yml"
+  release:
+    types: [published]
+  workflow_dispatch:
+
+concurrency:
+  group: uniffi-ci-${{ github.event.release.tag_name || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'release' }}
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-linux:
+    name: Format, Clippy, Live VM Tests & Codegen (Linux)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.release.tag_name || '' }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: bindings/uniffi
+      - name: Cache unkernel runtime artifacts
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/unkernel-rs
+          key: unkernel-artifacts-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/cache.rs') }}
+      - name: Fetch unkernel bundle and Alpine rootfs
+        run: cargo run --release --locked -- fetch
+      - name: Check formatting & Clippy
+        working-directory: bindings/uniffi
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --all-targets --locked -- -D warnings
+      - name: Run UniFFI unit & live VM tests
+        working-directory: bindings/uniffi
+        run: cargo test --release --locked -- --nocapture
+      - name: Verify Kotlin & Swift codegen
+        working-directory: bindings/uniffi
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --lib
+          mkdir -p generated/kotlin generated/swift
+          cargo run --locked --bin uniffi-bindgen -- generate \
+            --library target/release/libunkernel_uniffi.so \
+            --language kotlin \
+            --out-dir generated/kotlin
+          cargo run --locked --bin uniffi-bindgen -- generate \
+            --library target/release/libunkernel_uniffi.so \
+            --language swift \
+            --out-dir generated/swift
+          test -s generated/kotlin/dev/unkernel/uniffi/unkernel_uniffi.kt
+          test -s generated/swift/UnkernelFFI.swift
+          test -s generated/swift/UnkernelFFIFFI.h
+          test -s generated/swift/UnkernelFFIFFI.modulemap
+
+  android-bundle:
+    name: Build Android Kotlin + JNI Module (arm64-v8a & x86_64)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.release.tag_name || '' }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: aarch64-linux-android, x86_64-linux-android
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: bindings/uniffi
+      - name: Cross-compile Android JNI libs & generate Kotlin bindings
+        working-directory: bindings/uniffi
+        run: ./scripts/build-android.sh
+      - name: Package Android UniFFI module archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="unkernel-rs-uniffi-android"
+          mkdir -p "dist/${STAGE}"
+          cp -R bindings/uniffi/android/* "dist/${STAGE}/"
+          cp bindings/uniffi/README.md LICENSE-MIT LICENSE-APACHE "dist/${STAGE}/"
+          (cd dist && tar -czf "${STAGE}.tar.gz" "${STAGE}" && sha256sum "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256")
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: uniffi-android
+          path: |
+            dist/unkernel-rs-uniffi-android.tar.gz
+            dist/unkernel-rs-uniffi-android.tar.gz.sha256
+
+  swift-bundle:
+    name: Build Swift Bindings & Verify Syntax (macOS arm64)
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.release.tag_name || '' }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: bindings/uniffi
+      - name: Build macOS library & generate Swift bindings
+        working-directory: bindings/uniffi
+        run: ./scripts/build-swift.sh
+      - name: Verify generated Swift syntax
+        working-directory: bindings/uniffi
+        run: swiftc -parse swift/Sources/Unkernel/UnkernelFFI.swift
+      - name: Package Swift UniFFI bundle archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="unkernel-rs-uniffi-swift-macos-arm64"
+          mkdir -p "dist/${STAGE}/headers" "dist/${STAGE}/lib"
+          cp bindings/uniffi/swift/Package.swift "dist/${STAGE}/"
+          cp -R bindings/uniffi/swift/Sources "dist/${STAGE}/"
+          cp bindings/uniffi/generated/swift-headers/*.h bindings/uniffi/generated/swift-headers/*.modulemap "dist/${STAGE}/headers/"
+          cp bindings/uniffi/target/aarch64-apple-darwin/release/libunkernel_uniffi.a bindings/uniffi/target/aarch64-apple-darwin/release/libunkernel_uniffi.dylib "dist/${STAGE}/lib/"
+          cp bindings/uniffi/README.md LICENSE-MIT LICENSE-APACHE "dist/${STAGE}/"
+          (cd dist && tar -czf "${STAGE}.tar.gz" "${STAGE}" && shasum -a 256 "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256")
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: uniffi-swift-macos-arm64
+          path: |
+            dist/unkernel-rs-uniffi-swift-macos-arm64.tar.gz
+            dist/unkernel-rs-uniffi-swift-macos-arm64.tar.gz.sha256
+
+  attach-to-release:
+    name: Attach UniFFI Bundles to Published Release
+    needs: [test-linux, android-bundle, swift-bundle]
+    if: github.event_name == 'release' && !github.event.release.draft && !github.event.release.prerelease && startsWith(github.event.release.tag_name, 'v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: uniffi-*
+          merge-multiple: true
+          path: dist
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          tag_name: ${{ github.event.release.tag_name }}
+          files: |
+            dist/unkernel-rs-uniffi-*.tar.gz
+            dist/unkernel-rs-uniffi-*.sha256

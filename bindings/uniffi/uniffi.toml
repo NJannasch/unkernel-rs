@@ -1,0 +1,8 @@
+[bindings.kotlin]
+package_name = "dev.unkernel.uniffi"
+cdylib_name = "unkernel_uniffi"
+android = true
+
+[bindings.swift]
+module_name = "UnkernelFFI"
+cdylib_name = "unkernel_uniffi"
