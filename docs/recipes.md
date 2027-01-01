@@ -7,25 +7,36 @@ Every recipe below starts with a short **"Which option should I pick?"** table. 
 > **Air-gapped by default:** Every VM starts with zero outbound network access and zero host mounts. Networked recipes below opt in explicitly with `--net` (and `--allow-lan` only when connecting back to host `127.0.0.1`).
 
 <details>
-<summary><strong>How to run helper scripts (or your own scripts) with the CLI</strong></summary>
+<summary><strong>How to run helper scripts (or your own scripts) with <code>unkernel-rs exec</code></strong></summary>
 
-1. **Use our host helper scripts ([`scripts/`](https://github.com/NJannasch/unkernel-rs/tree/main/scripts)) without cloning the repo** (download, inspect, run):
+The repository separates **pure POSIX guest scripts** ([`scripts/guest/`](https://github.com/NJannasch/unkernel-rs/tree/main/scripts/guest)) from **host convenience wrappers** ([`scripts/*.sh`](https://github.com/NJannasch/unkernel-rs/tree/main/scripts)) with zero duplication:
+
+1. **Pipe any guest script via `--stdin` (works on Linux, macOS, Termux, and Windows — no repo clone needed):**
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/NJannasch/unkernel-rs/main/scripts/setup-alpine-openrc.sh
-chmod +x setup-alpine-openrc.sh
-./setup-alpine-openrc.sh ./alpine-openrc.img dropbear
+# Download once, inspect, and pipe into unkernel-rs exec --stdin
+curl -fsSLO https://raw.githubusercontent.com/NJannasch/unkernel-rs/main/scripts/guest/alpine-openrc.sh
+unkernel-rs exec --distro alpine --net --disk ./alpine-openrc.img -u root \
+  -e EXTRA_PKGS=dropbear --stdin -- sh < ./alpine-openrc.sh
+```
+
+```powershell
+# Windows PowerShell
+Get-Content .\alpine-openrc.sh -Raw | unkernel-rs exec --distro alpine --net --disk .\alpine-openrc.img -u root -e EXTRA_PKGS=dropbear --stdin -- sh
+```
+
+2. **Use the host wrappers in a cloned repo** (auto-sets `--mem`, `--cpus`, `--image`, and pipes `scripts/guest/*.sh`):
+
+```bash
+./scripts/setup-alpine-openrc.sh ./alpine-openrc.img dropbear
 ```
 
 *(Override the binary path with `UNKERNEL_BIN=/path/to/unkernel-rs` if it isn't on `PATH`.)*
 
-2. **Pass your own local guest script directly into `unkernel-rs exec`** via `--stdin` or a read-only `-m` mount:
+3. **Pass your own local script** either via `--stdin` or a read-only `-m` mount:
 
 ```bash
-# Pipe a local script into the VM over stdin
 unkernel-rs exec --stdin -- sh < ./my-guest-script.sh
-
-# Or mount a host folder read-only and execute from /scripts
 unkernel-rs exec -m ./my-scripts:/scripts:ro -- sh /scripts/my-guest-script.sh
 ```
 
@@ -54,9 +65,15 @@ Runs real `dockerd` + `containerd` + `runc` + `overlay2` + `nf_tables` + bridge 
 <details>
 <summary><strong>CLI &amp; Termux (Android, no root)</strong> — <code>docker run</code>, <code>docker build</code>, and <code>docker compose</code></summary>
 
-**Helper script (1 command):** [`scripts/run-docker-dind.sh`](https://github.com/NJannasch/unkernel-rs/blob/main/scripts/run-docker-dind.sh)
+**One-liner via `--stdin`:** [`scripts/guest/docker-dind.sh`](https://github.com/NJannasch/unkernel-rs/blob/main/scripts/guest/docker-dind.sh) (or host wrapper [`scripts/run-docker-dind.sh`](https://github.com/NJannasch/unkernel-rs/blob/main/scripts/run-docker-dind.sh))
 
 ```bash
+# Works on Linux, macOS, Termux, and Windows (PowerShell: Get-Content ... -Raw | ...)
+unkernel-rs exec --image docker:27-dind --mem 768 --cpus 2 --net --disk ./docker.img \
+  --timeout-ms 180000 -u root -e USER_CMD="docker run --rm hello-world" \
+  --stdin -- sh < scripts/guest/docker-dind.sh
+
+# Or in a cloned repo:
 ./scripts/run-docker-dind.sh ./docker.img -- docker run --rm hello-world
 ```
 
@@ -270,9 +287,14 @@ Podman runs without a background daemon using the C runtime `crun` and native ke
 <details>
 <summary><strong>CLI &amp; Termux (Android, no root)</strong> — <code>podman run</code> &amp; <code>podman build</code></summary>
 
-**Helper script (1 command):** [`scripts/run-podman.sh`](https://github.com/NJannasch/unkernel-rs/blob/main/scripts/run-podman.sh)
+**One-liner via `--stdin`:** [`scripts/guest/podman.sh`](https://github.com/NJannasch/unkernel-rs/blob/main/scripts/guest/podman.sh) (or host wrapper [`scripts/run-podman.sh`](https://github.com/NJannasch/unkernel-rs/blob/main/scripts/run-podman.sh))
 
 ```bash
+unkernel-rs exec --image mgoltzsche/podman:minimal --mem 384 --cpus 2 --net --disk ./podman.img \
+  --timeout-ms 120000 -u root -e USER_CMD="podman run --rm docker.io/library/hello-world" \
+  --stdin -- sh < scripts/guest/podman.sh
+
+# Or in a cloned repo:
 ./scripts/run-podman.sh ./podman.img -- podman run --rm docker.io/library/hello-world
 ```
 
@@ -401,9 +423,13 @@ Built-in distros boot the unmodified upstream `pithings/unkernel` images, which 
 <details>
 <summary><strong>Alpine — Enable full OpenRC</strong> (<code>rc-service</code>, <code>rc-status</code>, <code>rc-update</code>)</summary>
 
-**Helper script (1 command):** [`scripts/setup-alpine-openrc.sh`](https://github.com/NJannasch/unkernel-rs/blob/main/scripts/setup-alpine-openrc.sh)
+**One-liner via `--stdin`:** [`scripts/guest/alpine-openrc.sh`](https://github.com/NJannasch/unkernel-rs/blob/main/scripts/guest/alpine-openrc.sh) (or host wrapper [`scripts/setup-alpine-openrc.sh`](https://github.com/NJannasch/unkernel-rs/blob/main/scripts/setup-alpine-openrc.sh))
 
 ```bash
+unkernel-rs exec --distro alpine --net --disk ./alpine-openrc.img -u root \
+  -e EXTRA_PKGS=dropbear --stdin -- sh < scripts/guest/alpine-openrc.sh
+
+# Or in a cloned repo:
 ./scripts/setup-alpine-openrc.sh ./alpine-openrc.img dropbear
 ```
 
@@ -450,9 +476,13 @@ rc-service dropbear status
 <details>
 <summary><strong>Debian — Enable real <code>systemd</code> as PID 1</strong> (<code>systemctl</code>)</summary>
 
-**Helper script (1 command):** [`scripts/setup-debian-systemd.sh`](https://github.com/NJannasch/unkernel-rs/blob/main/scripts/setup-debian-systemd.sh)
+**One-liner via `--stdin`:** [`scripts/guest/debian-systemd.sh`](https://github.com/NJannasch/unkernel-rs/blob/main/scripts/guest/debian-systemd.sh) (or host wrapper [`scripts/setup-debian-systemd.sh`](https://github.com/NJannasch/unkernel-rs/blob/main/scripts/setup-debian-systemd.sh))
 
 ```bash
+unkernel-rs exec --distro debian --mem 512 --cpus 2 --net --disk ./debian-systemd.img \
+  --timeout-ms 240000 -u root --stdin -- sh < scripts/guest/debian-systemd.sh
+
+# Or in a cloned repo:
 ./scripts/setup-debian-systemd.sh ./debian-systemd.img
 ```
 

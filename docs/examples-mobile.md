@@ -17,9 +17,10 @@ unkernel-rs exec --net --image alpine:3.21 -- cat /etc/os-release
 # Mount a Termux folder in draft mode (:cow) or dynamic read-write (:rw)
 unkernel-rs exec -m "$HOME/project:/work:cow" --show-diff -- sh -c 'ls -la /work'
 
-# Run a local script inside the VM (via --stdin) or fetch a repo helper script
+# Run a local script inside the VM via --stdin (or fetch a guest recipe script)
 unkernel-rs exec --stdin -- sh < ./my-script.sh
-curl -fsSLO https://raw.githubusercontent.com/NJannasch/unkernel-rs/main/scripts/setup-alpine-openrc.sh && chmod +x setup-alpine-openrc.sh
+curl -fsSLO https://raw.githubusercontent.com/NJannasch/unkernel-rs/main/scripts/guest/alpine-openrc.sh
+unkernel-rs exec --distro alpine --net --disk ./alpine.img -u root -e EXTRA_PKGS=dropbear --stdin -- sh < ./alpine-openrc.sh
 
 # Free cached distro & OCI images on tight phone storage
 unkernel-rs cache status

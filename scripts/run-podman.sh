@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Run daemonless Podman (crun + native kernel overlay + cgroup v2) inside an
-# unkernel-rs micro-VM in as little as 384 MiB RAM.
+# Host wrapper: run daemonless Podman (crun + native kernel overlay) inside
+# unkernel-rs by piping scripts/guest/podman.sh via `unkernel-rs exec --stdin`.
 #
 # Usage:
 #   ./scripts/run-podman.sh <disk.img> [-- <shell_command>]
 #
 # Examples:
-#   ./scripts/run-podman.sh ./podman.img -- 'podman run --rm docker.io/library/hello-world'
+#   ./scripts/run-podman.sh ./podman.img -- podman run --rm docker.io/library/hello-world
 #   ./scripts/run-podman.sh ./podman.img -- 'podman info'
 #
 # Environment overrides:
@@ -23,6 +23,13 @@ if [[ $# -lt 1 || "$1" == "-h" || "$1" == "--help" ]]; then
   exit 0
 fi
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+GUEST_SCRIPT="$SCRIPT_DIR/guest/podman.sh"
+if [[ ! -r "$GUEST_SCRIPT" ]]; then
+  echo "error: missing $GUEST_SCRIPT (clone the repo, or pipe scripts/guest/podman.sh directly via --stdin)" >&2
+  exit 1
+fi
+
 DISK="$1"
 shift
 if [[ "${1:-}" == "--" ]]; then
@@ -30,7 +37,7 @@ if [[ "${1:-}" == "--" ]]; then
 fi
 
 if [[ $# -eq 0 ]]; then
-  USER_CMD="podman info --format 'ver={{.Version.Version}} runtime={{.Host.OCIRuntime.Name}} storage={{.Store.GraphDriverName}} cgroup={{.Host.CgroupsVersion}}'"
+  USER_CMD=""
 elif [[ $# -eq 1 ]]; then
   USER_CMD="$1"
 else
@@ -52,22 +59,4 @@ PODMAN_IMAGE="${PODMAN_IMAGE:-mgoltzsche/podman:minimal}"
   --timeout-ms "$UNKERNEL_TIMEOUT_MS" \
   -u root \
   -e "USER_CMD=$USER_CMD" \
-  -- sh -c '
-set -eu
-mkdir -p /run /tmp /var/tmp /var/lib/containers /sys/fs/cgroup /root
-mount -t tmpfs tmpfs /run
-mount -t tmpfs tmpfs /tmp
-mount -t tmpfs tmpfs /var/tmp
-mount -t cgroup2 none /sys/fs/cgroup
-mount /dev/wdb /var/lib/containers
-
-export HOME=/root TMPDIR=/tmp CONTAINERS_STORAGE_CONF=/etc/containers/storage.conf
-cat > /etc/containers/storage.conf <<EOF
-[storage]
-driver = "overlay"
-runroot = "/run/containers/storage"
-graphroot = "/var/lib/containers/storage"
-EOF
-
-sh -c "$USER_CMD"
-'
+  --stdin -- sh < "$GUEST_SCRIPT"

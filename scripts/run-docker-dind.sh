@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Boot real Docker Engine (dockerd + containerd + runc + overlay2 + compose v2)
-# inside an unkernel-rs micro-VM using the official docker:27-dind OCI image.
+# Host wrapper: boot real Docker Engine (docker:27-dind) inside unkernel-rs
+# by piping scripts/guest/docker-dind.sh via `unkernel-rs exec --stdin`.
 #
 # Usage:
 #   ./scripts/run-docker-dind.sh <disk.img> [-- <shell_command>]
 #
 # Examples:
-#   ./scripts/run-docker-dind.sh ./docker.img -- 'docker run --rm hello-world'
+#   ./scripts/run-docker-dind.sh ./docker.img -- docker run --rm hello-world
 #   ./scripts/run-docker-dind.sh ./docker.img -- 'docker info'
 #
 # Environment overrides:
@@ -23,6 +23,13 @@ if [[ $# -lt 1 || "$1" == "-h" || "$1" == "--help" ]]; then
   exit 0
 fi
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+GUEST_SCRIPT="$SCRIPT_DIR/guest/docker-dind.sh"
+if [[ ! -r "$GUEST_SCRIPT" ]]; then
+  echo "error: missing $GUEST_SCRIPT (clone the repo, or pipe scripts/guest/docker-dind.sh directly via --stdin)" >&2
+  exit 1
+fi
+
 DISK="$1"
 shift
 if [[ "${1:-}" == "--" ]]; then
@@ -30,7 +37,7 @@ if [[ "${1:-}" == "--" ]]; then
 fi
 
 if [[ $# -eq 0 ]]; then
-  USER_CMD="docker version && docker info --format 'Server={{.ServerVersion}} Driver={{.Driver}} Cgroup=v{{.CgroupVersion}}'"
+  USER_CMD=""
 elif [[ $# -eq 1 ]]; then
   USER_CMD="$1"
 else
@@ -52,34 +59,4 @@ DOCKER_DIND_IMAGE="${DOCKER_DIND_IMAGE:-docker:27-dind}"
   --timeout-ms "$UNKERNEL_TIMEOUT_MS" \
   -u root \
   -e "USER_CMD=$USER_CMD" \
-  -- sh -c '
-set -eu
-mkdir -p /run /tmp /var/lib/docker /sys/fs/cgroup
-mount -t tmpfs tmpfs /run
-mount -t tmpfs tmpfs /tmp
-mount -t cgroup2 none /sys/fs/cgroup
-mount /dev/wdb /var/lib/docker
-
-dockerd --host=unix:///run/docker.sock >/tmp/dockerd.log 2>&1 &
-DPID=$!
-trap "kill $DPID 2>/dev/null || true; wait $DPID 2>/dev/null || true" EXIT
-
-ready=0
-for i in $(seq 1 25); do
-  if docker -H unix:///run/docker.sock info >/dev/null 2>&1; then
-    ready=1
-    break
-  fi
-  kill -0 "$DPID" 2>/dev/null || break
-  sleep 1
-done
-
-if [ "$ready" -ne 1 ]; then
-  echo "error: dockerd failed to start" >&2
-  tail -n 30 /tmp/dockerd.log >&2 || true
-  exit 1
-fi
-
-export DOCKER_HOST=unix:///run/docker.sock
-sh -c "$USER_CMD"
-'
+  --stdin -- sh < "$GUEST_SCRIPT"

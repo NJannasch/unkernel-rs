@@ -1,34 +1,46 @@
 # Helper Scripts (`unkernel-rs`)
 
-Ready-to-run host wrapper scripts for common persistent-disk and container setups. All scripts call `unkernel-rs` on your `PATH` (override with `UNKERNEL_BIN=/path/to/unkernel-rs`).
+This folder separates **pure POSIX guest scripts** ([`scripts/guest/`](guest/)) from **host convenience wrappers** (`scripts/*.sh`) with zero duplication — every host wrapper simply pipes its matching `scripts/guest/*.sh` file via `unkernel-rs exec --stdin -- sh`.
 
-| Script | Purpose | Example |
+## 1. Guest Scripts (`scripts/guest/` — work on every OS via `--stdin`)
+
+Pure POSIX `sh` scripts that run **inside the guest VM**. Pipe them directly from Linux, macOS, Termux, Windows PowerShell, Python, or Rust — or run them inside an interactive `unkernel-rs shell`:
+
+| Guest Script | Purpose | Direct `--stdin` Example |
 | --- | --- | --- |
-| [`setup-alpine-openrc.sh`](setup-alpine-openrc.sh) | Enable full **OpenRC** on a persistent Alpine `--disk` | `./scripts/setup-alpine-openrc.sh ./alpine-openrc.img dropbear` |
-| [`setup-debian-systemd.sh`](setup-debian-systemd.sh) | Switch a persistent Debian `--disk` to real **`systemd`** (PID 1) | `./scripts/setup-debian-systemd.sh ./debian-systemd.img` |
-| [`run-podman.sh`](run-podman.sh) | Run daemonless **Podman** (`crun` + native `overlay`, `384 MiB` RAM) | `./scripts/run-podman.sh ./podman.img -- podman run --rm docker.io/library/hello-world` |
-| [`run-docker-dind.sh`](run-docker-dind.sh) | Run **Docker Engine** (`docker:27-dind` + `overlay2` + `compose` v2) | `./scripts/run-docker-dind.sh ./docker.img -- docker run --rm hello-world` |
+| [`guest/alpine-openrc.sh`](guest/alpine-openrc.sh) | Enable full **OpenRC** on Alpine `--disk` | `unkernel-rs exec --distro alpine --net --disk ./alpine.img -u root -e EXTRA_PKGS=dropbear --stdin -- sh < scripts/guest/alpine-openrc.sh` |
+| [`guest/debian-systemd.sh`](guest/debian-systemd.sh) | Switch Debian `--disk` to **`systemd`** (PID 1) | `unkernel-rs exec --distro debian --mem 512 --cpus 2 --net --disk ./debian.img --timeout-ms 240000 -u root --stdin -- sh < scripts/guest/debian-systemd.sh` |
+| [`guest/podman.sh`](guest/podman.sh) | Run daemonless **Podman** (`crun` + native `overlay`) | `unkernel-rs exec --image mgoltzsche/podman:minimal --mem 384 --cpus 2 --net --disk ./podman.img --timeout-ms 120000 -u root -e USER_CMD="podman run --rm docker.io/library/hello-world" --stdin -- sh < scripts/guest/podman.sh` |
+| [`guest/docker-dind.sh`](guest/docker-dind.sh) | Run **Docker Engine** (`docker:27-dind` + `compose` v2) | `unkernel-rs exec --image docker:27-dind --mem 768 --cpus 2 --net --disk ./docker.img --timeout-ms 180000 -u root -e USER_CMD="docker run --rm hello-world" --stdin -- sh < scripts/guest/docker-dind.sh` |
 
-## Using without cloning the repo (Linux / macOS / Termux)
+*(In `guest/podman.sh` and `guest/docker-dind.sh`, if `--disk` is omitted, storage automatically falls back to in-memory `tmpfs`.)*
 
-Download any script, inspect it, and run it directly:
+### Without cloning the repo (Linux / macOS / Termux / Windows PowerShell)
 
-```bash
-curl -fsSLO https://raw.githubusercontent.com/NJannasch/unkernel-rs/main/scripts/setup-alpine-openrc.sh
-chmod +x setup-alpine-openrc.sh
-./setup-alpine-openrc.sh ./alpine-openrc.img dropbear
-```
-
-## Passing your own script file into `unkernel-rs` CLI
-
-You don't need a wrapper to run your own guest scripts — `unkernel-rs exec` supports both `--stdin` piping and read-only folder mounts:
+Download a single guest script, inspect it, and pipe it via `--stdin`:
 
 ```bash
-# Option A: Pipe a local script directly via --stdin
-unkernel-rs exec --stdin -- sh < ./my-guest-script.sh
-
-# Option B: Mount a host scripts directory read-only
-unkernel-rs exec -m ./my-scripts:/scripts:ro -- sh /scripts/my-guest-script.sh
+# Linux / macOS / Termux
+curl -fsSLO https://raw.githubusercontent.com/NJannasch/unkernel-rs/main/scripts/guest/alpine-openrc.sh
+unkernel-rs exec --distro alpine --net --disk ./alpine-openrc.img -u root \
+  -e EXTRA_PKGS=dropbear --stdin -- sh < ./alpine-openrc.sh
 ```
 
-PRs adding helper scripts for additional init systems (such as `runit` or `s6`) or distros are welcome!
+```powershell
+# Windows PowerShell
+Invoke-WebRequest https://raw.githubusercontent.com/NJannasch/unkernel-rs/main/scripts/guest/alpine-openrc.sh -OutFile alpine-openrc.sh
+Get-Content .\alpine-openrc.sh -Raw | unkernel-rs exec --distro alpine --net --disk .\alpine-openrc.img -u root -e EXTRA_PKGS=dropbear --stdin -- sh
+```
+
+## 2. Host Convenience Wrappers (`scripts/*.sh` — for cloned repos on Linux / macOS / Termux)
+
+Short bash wrappers that pass the recommended `--mem`, `--cpus`, `--image`, and `--timeout-ms` flags and pipe `scripts/guest/*.sh` automatically (override binary path with `UNKERNEL_BIN=/path/to/unkernel-rs`):
+
+```bash
+./scripts/setup-alpine-openrc.sh ./alpine-openrc.img dropbear
+./scripts/setup-debian-systemd.sh ./debian-systemd.img
+./scripts/run-podman.sh ./podman.img -- podman run --rm docker.io/library/hello-world
+./scripts/run-docker-dind.sh ./docker.img -- docker run --rm hello-world
+```
+
+PRs adding guest scripts for additional init systems (such as `runit` or `s6`) or distros are welcome!
