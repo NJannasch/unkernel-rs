@@ -391,8 +391,9 @@ Unit and live Linux VM integration tests cover `kwpatch` SHA-256 identity, `exec
 
 ---
 
-## Security & Release Notes
+## Contributing, Security & Release Notes
 
+- PRs, bug reports, and ideas welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) and [GitHub Discussions](https://github.com/NJannasch/unkernel-rs/discussions).
 - Threat model, isolation rings, and vulnerability reporting: [SECURITY.md](SECURITY.md)
 - Release notes: [CHANGELOG.md](CHANGELOG.md) and [GitHub Releases](https://github.com/NJannasch/unkernel-rs/releases).
 
