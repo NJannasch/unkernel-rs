@@ -17,6 +17,8 @@ Engineering write-ups: [Linux VM in `pip install`](https://njannasch.dev/blog/li
 
 Reference docs: **[Live Docs](https://njannasch.github.io/unkernel-rs/)** · [`examples`](docs/examples.md) (CLI, Rust, Python & Android) · [`cli`](docs/cli.md) · [`python`](docs/python.md) · [`android-and-mobile`](docs/android-and-mobile.md) · [`llms.txt`](llms.txt).
 
+![unkernel-rs running an air-gapped Linux 7.3.4+ command with a :cow mount and unified diff preview](assets/demo.gif)
+
 ### Install
 
 ```bash

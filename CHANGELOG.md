@@ -2,6 +2,15 @@
 
 Notable changes to `unkernel-rs`. Full commit history and compare links are available on [GitHub Releases](https://github.com/NJannasch/unkernel-rs/releases).
 
+## [v0.18.0] - 2027-01-01
+
+**Cache management CLI (`cache status` / `cache clear` / `images --clear`), UniFFI Kotlin (Android) & Swift bindings, Material 3 Android Kotlin app, and live `mdBook` documentation site.**
+
+- **Cache inspection & clearing (`unkernel-rs cache` & `images --clear`):** Added `unkernel-rs cache status [--cache-dir DIR] [--json]`, `unkernel-rs cache clear [--distro] [--oci] [--kernel] [--cwasm] [--all] [--dry-run] [--json]` (defaults to clearing downloaded distro + OCI images while preserving compiled `.cwasm` caches and `snapshots/`), and `unkernel-rs images --clear`. Never follows symlinks.
+- **UniFFI Kotlin (Android) & Swift bindings (`bindings/uniffi/`):** Added cross-platform UniFFI 0.33 bindings with Freeze-on-Ask `ApprovalDelegate`, `AuditDelegate`, live `fork()`, and portable `KWSNAP1` checkpoints, plus CI/release bundles (#12).
+- **Android Kotlin app & quickstarts (`examples/android-kotlin/`):** Added a Material 3 UniFFI Android Kotlin app along with Rust and Swift quickstarts (#13).
+- **Live `mdBook` docs site ([njannasch.github.io/unkernel-rs](https://njannasch.github.io/unkernel-rs/)):** Added `docs/` (`examples-cli`, `examples-python`, `examples-rust`, `examples-mobile`, `cli`, `python`, `android-and-mobile`), searchable sidebar navigation, light/dark themes, PyPI `Documentation` URL metadata, synced `TimelineRecorder.get_step` in `__init__.pyi`, and refreshed `llms.txt` / `skills/unkernel-rs/SKILL.md` / `AGENTS.md` (#14).
+
 ## [v0.17.2] - 2026-12-31
 
 **Experimental Android & Termux support (CLI binaries + PEP 738 Python wheels) and explicit air-gap defaults documentation (#10).**
