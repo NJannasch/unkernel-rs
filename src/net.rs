@@ -2237,10 +2237,7 @@ impl NetStack {
         let wnd = c.rcv_wnd();
         if !c.sendq.is_empty() {
             let n = c.sendq.len().min(in_flight as usize).min(c.mss);
-            let mut seg = Vec::with_capacity(n);
-            for i in 0..n {
-                seg.push(c.sendq[i]);
-            }
+            let seg: Vec<u8> = c.sendq.iter().take(n).copied().collect();
             let _ = self.send_tcp_raw(
                 c.key.dst_ip,
                 c.key.dst_port,
