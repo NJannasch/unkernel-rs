@@ -137,7 +137,44 @@ with snap.warm_pool(size=2, sinkhole=True, time_warp=True, on_audit=events.appen
 print([e for e in events if e["event"] == "net.tls_decrypted"])
 ```
 
-## 8. Built-In MCP Server (`unkernel-mcp`)
+## 8. Auto-Starting Services on Boot (Debian `sysv-rc`, Alpine `inittab`, or `systemd`)
+
+```python
+import unkernel_rs
+
+# Debian (--distro debian) runs sysv-rc services on boot via /usr/local/sbin/kw-init.
+# Always register scripts with `update-rc.d` so startpar's .depend.start stays updated.
+INIT_SCRIPT = """cat << 'EOF' > /etc/init.d/demo-svc
+#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          demo-svc
+# Required-Start:
+# Required-Stop:
+# Default-Start:     2
+# Default-Stop:      0 1 6
+### END INIT INFO
+case "$1" in
+  start) echo "started-by-sysv-rc" > /run/demo-sysv.status ;;
+esac
+EOF
+chmod +x /etc/init.d/demo-svc
+update-rc.d demo-svc defaults
+sync
+"""
+
+with unkernel_rs.Vm(distro="debian", memory_mib=512, data_disk="debian.img") as vm:
+    vm.shell(INIT_SCRIPT, user="root")
+
+# Next boot auto-starts the service via sysv-rc before exec() runs:
+with unkernel_rs.Vm(distro="debian", memory_mib=512, data_disk="debian.img") as vm:
+    print(vm.shell("cat /run/demo-sysv.status").stdout_text)
+
+# For full systemd as PID 1, pass a systemd EROFS image (e.g. unkernel-nixos):
+# with unkernel_rs.Vm(distro_file="./nixos.erofs", memory_mib=512) as vm:
+#     print(vm.shell("ps -p 1 -o pid,comm").stdout_text)
+```
+
+## 9. Built-In MCP Server (`unkernel-mcp`)
 
 ```json
 {

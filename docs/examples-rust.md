@@ -104,6 +104,56 @@ fn main() -> wasmtime::Result<()> {
 }
 ```
 
+## 4. Auto-Starting Services on Boot (Debian `sysv-rc` or Custom `systemd` Image)
+
+```rust
+use std::path::PathBuf;
+use unkernel_rs::{ExecOptions, Vm, VmConfig};
+
+fn main() -> wasmtime::Result<()> {
+    // 1. Register a sysv-rc service on Debian with a persistent ext4 overlay disk.
+    //    Use `update-rc.d` so Debian's startpar dependency cache picks it up.
+    let make_cfg = || VmConfig {
+        distro: Some("debian".into()),
+        memory_mib: 512,
+        data_disk: Some(PathBuf::from("debian.img")),
+        ..VmConfig::default()
+    };
+
+    let mut setup = ExecOptions::shell(
+        r#"cat << 'EOF' > /etc/init.d/demo-svc
+#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          demo-svc
+# Required-Start:
+# Required-Stop:
+# Default-Start:     2
+# Default-Stop:      0 1 6
+### END INIT INFO
+case "$1" in
+  start) echo "started-by-sysv-rc" > /run/demo-sysv.status ;;
+esac
+EOF
+chmod +x /etc/init.d/demo-svc && update-rc.d demo-svc defaults && sync"#,
+    );
+    setup.user = Some("root".into());
+
+    {
+        let vm = Vm::boot(make_cfg())?;
+        vm.exec(&setup)?;
+    }
+
+    // 2. Next boot runs /etc/init.d/demo-svc start automatically via kw-init -> sysv-rc.
+    let vm = Vm::boot(make_cfg())?;
+    let res = vm.exec(&ExecOptions::shell("cat /run/demo-sysv.status"))?;
+    println!("{}", res.stdout_lossy());
+
+    // For full systemd as PID 1, pass a systemd EROFS image (e.g. unkernel-nixos):
+    // let cfg = VmConfig { distro_file: Some("nixos.erofs".into()), memory_mib: 512, ..VmConfig::default() };
+    Ok(())
+}
+```
+
 ## Runnable Cargo Examples
 
 Clone the repo and run any built-in example directly with `cargo run --release --example <name>`:
