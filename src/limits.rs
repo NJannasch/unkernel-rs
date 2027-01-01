@@ -49,6 +49,9 @@ impl FrameQueue {
         true
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.frames.len()
+    }
     pub(crate) fn front(&self) -> Option<&Vec<u8>> {
         self.frames.front()
     }
