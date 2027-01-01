@@ -2,6 +2,16 @@
 
 Notable changes to `unkernel-rs`. Full commit history and compare links are available on [GitHub Releases](https://github.com/NJannasch/unkernel-rs/releases).
 
+## [v0.18.1] - 2027-01-02
+
+**Android 16/17 SELinux OCI cache fix, `-m` bind-mounts inside `--image`, JIT live-instance budget & shared `Module` cache, SLiRP backpressure/fast-retransmit, and single-vCPU `docker-dind.sh` improvements.**
+
+- **Android SELinux OCI caching (`src/oci.rs`):** Replaced `cap_tempfile::TempFile::replace()` (`O_TMPFILE` + `linkat("/proc/self/fd/...")`, denied by Android SELinux under private `0700`/`0755` `HOME` directories) with `write_cache_file_atomic()` using a staged sibling temp directory (`0600` `create_new` + `rename`). Verified on Android 16 and Android 17.
+- **Host `-m` mounts visible inside `--image` chroots (`src/host.rs`):** Bind-mount user 9P mounts into `/mnt/oci` (preserving `:ro` read-only remounts) so `-m` folders remain accessible after entering `--image` containers.
+- **Guest JIT budget & cross-vCPU `Module` cache (`src/jit.rs`):** Release `live_instances` in `TaskJitState::drop` when Linux threads exit, raise cumulative JIT budgets for multi-thread Go daemons (`dockerd`, `k3s`), and share a bounded LRU SHA-256 compiled `Module` cache across vCPUs.
+- **User-space TCP pacing & fast retransmit (`src/net.rs`, `src/limits.rs`):** Add `RX_FLUSH_HIGH_WATER` backpressure before emitting data frames to prevent silent `FrameQueue` tail drops, add RFC 5681 3-dup-ACK single-segment fast retransmit, switch RTO recovery from Go-Back-N window floods to single-segment retransmission, and tighten `RTO_INITIAL` (250 ms) and watchdog ticks (25 ms).
+- **Single-vCPU Docker guest script (`scripts/guest/docker-dind.sh`):** Pre-start `containerd` and poll Unix sockets with pure shell `[ -S ... ]` instead of spawning `docker info` every second, preventing 15s startup timeouts on single-vCPU Android phones.
+
 ## [v0.18.0] - 2027-01-01
 
 **Cache management CLI (`cache status` / `cache clear` / `images --clear`), UniFFI Kotlin (Android) & Swift bindings, Material 3 Android Kotlin app, and live `mdBook` documentation site.**
