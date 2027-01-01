@@ -3,11 +3,12 @@
 #
 # Run via stdin from any host OS (Linux, macOS, Termux, Windows PowerShell):
 #   unkernel-rs exec --distro debian --mem 512 --cpus 2 --net --disk ./debian-systemd.img \
-#     --timeout-ms 240000 -u root --stdin -- sh < scripts/guest/debian-systemd.sh
+#     --timeout-ms 240000 -u root --stdin -- sh -s < scripts/guest/debian-systemd.sh
 #
-# Optional env: EXTRA_PKGS="openssh-server curl"
+# Optional extra apt packages: pass via `sh -s pkg1 pkg2` or `-e EXTRA_PKGS="pkg1 pkg2"`.
 set -eu
 
+EXTRA_PKGS="${EXTRA_PKGS:-$*}"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y --no-install-recommends systemd ${EXTRA_PKGS:-}

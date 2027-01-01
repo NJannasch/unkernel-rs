@@ -4,11 +4,12 @@
 #
 # Run via stdin from any host OS (Linux, macOS, Termux, Windows PowerShell):
 #   unkernel-rs exec --image docker:27-dind --mem 768 --cpus 2 --net --disk ./docker.img \
-#     --timeout-ms 180000 -u root -e USER_CMD="docker run --rm hello-world" \
-#     --stdin -- sh < scripts/guest/docker-dind.sh
+#     --timeout-ms 180000 -u root --stdin -- sh -s "docker run --rm hello-world" < scripts/guest/docker-dind.sh
 #
 # Uses persistent ext4 /dev/wdb when --disk is attached, otherwise falls back to tmpfs.
 set -eu
+
+USER_CMD="${USER_CMD:-$*}"
 
 mkdir -p /run /tmp /var/lib/docker /sys/fs/cgroup
 mount -t tmpfs tmpfs /run

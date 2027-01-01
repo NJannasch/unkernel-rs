@@ -15,22 +15,23 @@ Pure POSIX `sh` scripts that run **inside the guest VM**. Pipe them directly fro
 
 *(In `guest/podman.sh` and `guest/docker-dind.sh`, if `--disk` is omitted, storage automatically falls back to in-memory `tmpfs`.)*
 
-### Without cloning the repo (Linux / macOS / Termux / Windows PowerShell)
+### Without cloning the repo (1-line command — runs *inside* the sandbox, not on your host)
 
-Download a single guest script, inspect it, and pipe it via `--stdin`:
+Every script in `scripts/guest/` is self-contained and accepts positional arguments via `sh -s` (or `-e EXTRA_PKGS=...` / `-e USER_CMD=...`):
 
 ```bash
-# Linux / macOS / Termux
-curl -fsSLO https://raw.githubusercontent.com/NJannasch/unkernel-rs/main/scripts/guest/alpine-openrc.sh
-unkernel-rs exec --distro alpine --net --disk ./alpine-openrc.img -u root \
-  -e EXTRA_PKGS=dropbear --stdin -- sh < ./alpine-openrc.sh
+# Linux / macOS / Termux — runs inside the isolated micro-VM, never on your host
+curl -fsSL https://raw.githubusercontent.com/NJannasch/unkernel-rs/main/scripts/guest/alpine-openrc.sh \
+  | unkernel-rs exec --distro alpine --net --disk ./alpine-openrc.img -u root --stdin -- sh -s dropbear
 ```
 
 ```powershell
 # Windows PowerShell
-Invoke-WebRequest https://raw.githubusercontent.com/NJannasch/unkernel-rs/main/scripts/guest/alpine-openrc.sh -OutFile alpine-openrc.sh
-Get-Content .\alpine-openrc.sh -Raw | unkernel-rs exec --distro alpine --net --disk .\alpine-openrc.img -u root -e EXTRA_PKGS=dropbear --stdin -- sh
+(Invoke-WebRequest https://raw.githubusercontent.com/NJannasch/unkernel-rs/main/scripts/guest/alpine-openrc.sh).Content `
+  | unkernel-rs exec --distro alpine --net --disk .\alpine-openrc.img -u root --stdin -- sh -s dropbear
 ```
+
+*(Prefer inspecting first? Save with `curl -fsSLO ...` and pipe with `--stdin -- sh -s dropbear < ./alpine-openrc.sh`.)*
 
 ## 2. Host Convenience Wrappers (`scripts/*.sh` — for cloned repos on Linux / macOS / Termux)
 

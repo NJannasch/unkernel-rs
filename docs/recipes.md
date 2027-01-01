@@ -11,19 +11,21 @@ Every recipe below starts with a short **"Which option should I pick?"** table. 
 
 The repository separates **pure POSIX guest scripts** ([`scripts/guest/`](https://github.com/NJannasch/unkernel-rs/tree/main/scripts/guest)) from **host convenience wrappers** ([`scripts/*.sh`](https://github.com/NJannasch/unkernel-rs/tree/main/scripts)) with zero duplication:
 
-1. **Pipe any guest script via `--stdin` (works on Linux, macOS, Termux, and Windows — no repo clone needed):**
+1. **Pipe any self-contained guest script via `--stdin -- sh -s <args>` (works on Linux, macOS, Termux, and Windows — runs *inside* the sandbox, never on your host):**
 
 ```bash
-# Download once, inspect, and pipe into unkernel-rs exec --stdin
-curl -fsSLO https://raw.githubusercontent.com/NJannasch/unkernel-rs/main/scripts/guest/alpine-openrc.sh
-unkernel-rs exec --distro alpine --net --disk ./alpine-openrc.img -u root \
-  -e EXTRA_PKGS=dropbear --stdin -- sh < ./alpine-openrc.sh
+# One-liner without cloning the repo (pass extra packages/commands after `sh -s`)
+curl -fsSL https://raw.githubusercontent.com/NJannasch/unkernel-rs/main/scripts/guest/alpine-openrc.sh \
+  | unkernel-rs exec --distro alpine --net --disk ./alpine-openrc.img -u root --stdin -- sh -s dropbear
 ```
 
 ```powershell
 # Windows PowerShell
-Get-Content .\alpine-openrc.sh -Raw | unkernel-rs exec --distro alpine --net --disk .\alpine-openrc.img -u root -e EXTRA_PKGS=dropbear --stdin -- sh
+(Invoke-WebRequest https://raw.githubusercontent.com/NJannasch/unkernel-rs/main/scripts/guest/alpine-openrc.sh).Content `
+  | unkernel-rs exec --distro alpine --net --disk .\alpine-openrc.img -u root --stdin -- sh -s dropbear
 ```
+
+*(Prefer inspecting first? Save with `curl -fsSLO ...` and pipe with `--stdin -- sh -s dropbear < ./alpine-openrc.sh`.)*
 
 2. **Use the host wrappers in a cloned repo** (auto-sets `--mem`, `--cpus`, `--image`, and pipes `scripts/guest/*.sh`):
 

@@ -3,11 +3,12 @@
 #
 # Run via stdin from any host OS (Linux, macOS, Termux, Windows PowerShell):
 #   unkernel-rs exec --distro alpine --net --disk ./alpine-openrc.img -u root \
-#     -e EXTRA_PKGS="dropbear" --stdin -- sh < scripts/guest/alpine-openrc.sh
+#     --stdin -- sh -s dropbear < scripts/guest/alpine-openrc.sh
 #
 # Or directly inside an interactive `unkernel-rs shell` as root.
 set -eu
 
+EXTRA_PKGS="${EXTRA_PKGS:-$*}"
 apk add --no-cache openrc ${EXTRA_PKGS:-}
 
 grep -q '^rc_sys=' /etc/rc.conf 2>/dev/null || echo 'rc_sys="lxc"' >> /etc/rc.conf
