@@ -53,7 +53,7 @@ Shared across `exec`, `shell`, `fetch`, `checkpoint`, `join`, `serve`, `mcp`, `w
 | Flag | Default | Description |
 | --- | --- | --- |
 | `-m, --mount <SPEC>` | — | Mount host directory via 9P2000.L: `HOST_DIR:GUEST_PATH[:ro\|rw\|cow]` (repeatable). `:rw` grows dynamically with host free space; `:cow` keeps writes in memory until committed. |
-| `--disk <PATH>` *(alias `--data`)* | — | Attach a persistent `ext4` data/overlay disk (`/dev/wdb`). Auto-created as a **sparse 4 GiB** file if missing (consumes only written blocks on sparse-supporting filesystems such as Linux/Termux `ext4` / `f2fs`). |
+| `--disk <PATH>` *(alias `--data`)* | — | Attach a persistent `ext4` data/overlay disk (`/dev/wdb`). Auto-created as a **sparse 4 GiB** file if missing (consumes only written blocks on sparse-supporting filesystems such as Linux/Termux `ext4` / `f2fs`). Grow offline with `truncate -s 8G <path>` (`kwbox growfs` expands `/data` on next boot; see [Advanced Recipes](recipes.md#4-growing-a-persistent---disk-past-4-gib)). |
 | `--disk-ro` | `false` | Attach `--disk` read-only |
 | `--disk-snapshot` | `false` | Keep writes to `--disk` in an in-memory COW overlay without mutating the host image |
 
@@ -63,7 +63,7 @@ Shared across `exec`, `shell`, `fetch`, `checkpoint`, `join`, `serve`, `mcp`, `w
 | --- | --- | --- |
 | `--net` | `false` | Enable user-space outbound networking (DHCP + DNS + TCP NAT; private/LAN/loopback ranges remain blocked) |
 | `--allow-host <DOMAIN>` | — | Restrict outbound DNS & TCP to allowed domain/subdomain(s) (repeatable; implies `--net`) |
-| `--allow-lan` | `false` | Allow outbound connections to private/LAN/loopback IPv4 ranges when `--net` is enabled |
+| `--allow-lan` | `false` | Allow outbound connections to private/LAN/loopback IPv4 ranges when `--net` is enabled (also aliases SLiRP gateway `10.0.2.2` to host `127.0.0.1`, useful for Termux-X11 / host X11; see [Advanced Recipes](recipes.md#3-gui-apps--desktops-direct-x11--termux-x11-vs-vnc)) |
 | `-p, --publish <SPEC>` | — | Forward host TCP port into guest: `[HOST_IP:]HOST_PORT:GUEST_PORT` (defaults to `127.0.0.1`; keeps outbound egress blocked unless `--net` is also set) |
 | `--vmi-tls` | `false` | Zero-touch SharedMemory TLS key extraction & HTTPS plaintext auditing (implies `--net`) |
 | `--tls-keylog <PATH>` | — | Append Wireshark `SSLKEYLOGFILE` entries from `--vmi-tls` to a host file |
@@ -102,7 +102,7 @@ Shared across `exec`, `shell`, `fetch`, `checkpoint`, `join`, `serve`, `mcp`, `w
 - `-w, --cwd <PATH>` — Guest working directory
 - `-e, --env <KEY=VAL>` — Environment variable (repeatable)
 - `--timeout-ms <MS>` — Per-command timeout (default `30000`)
-- `--stdin` — Pipe host stdin into the guest command
+- `--stdin` — Pipe host stdin into the guest command (e.g. `unkernel-rs exec --stdin -- sh < ./my-script.sh`)
 - `--json` — Emit structured JSON result instead of raw stdout/stderr
 - `--show-diff` — Print created/modified/deleted file diffs for `:cow` mounts after exit
 - `--commit-cow` — Commit `:cow` changes back to the host only if exit code is `0`

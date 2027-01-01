@@ -14,6 +14,10 @@ unkernel-rs exec -- uname -a
 # Run a shell pipeline with custom environment variables and working directory
 unkernel-rs exec -e GREETING=hello -w /tmp -- sh -c 'echo "$GREETING from $(hostname)"'
 
+# Run a local script file inside the VM (via --stdin or a read-only mount)
+unkernel-rs exec --stdin -- sh < ./my-script.sh
+unkernel-rs exec -m ./scripts:/scripts:ro -- sh /scripts/my-script.sh
+
 # Run as isolated guest root (never touches host root)
 unkernel-rs exec -u root -- id
 
@@ -175,4 +179,4 @@ unkernel-rs replay ./tl diff-ram 0 1 --json
 }
 ```
 
-See the full flag table in [CLI Reference](cli.md).
+See [Advanced Recipes](recipes.md) for collapsible `dockerd` / `podman`, OpenRC / Debian `systemd`, Termux-X11 / VNC, and `--disk` resize guides, and the full flag table in [CLI Reference](cli.md).

@@ -17,6 +17,10 @@ unkernel-rs exec --net --image alpine:3.21 -- cat /etc/os-release
 # Mount a Termux folder in draft mode (:cow) or dynamic read-write (:rw)
 unkernel-rs exec -m "$HOME/project:/work:cow" --show-diff -- sh -c 'ls -la /work'
 
+# Run a local script inside the VM (via --stdin) or fetch a repo helper script
+unkernel-rs exec --stdin -- sh < ./my-script.sh
+curl -fsSLO https://raw.githubusercontent.com/NJannasch/unkernel-rs/main/scripts/setup-alpine-openrc.sh && chmod +x setup-alpine-openrc.sh
+
 # Free cached distro & OCI images on tight phone storage
 unkernel-rs cache status
 unkernel-rs cache clear
@@ -126,4 +130,4 @@ let snap = try vm.ramSnapshot()
 try snap.saveKwsnap(path: "warm.kwsnap")
 ```
 
-See [Android, Kotlin & Swift Guide](android-and-mobile.md) for build scripts, full `VmOptions` reference, and troubleshooting.
+See [Advanced Recipes](recipes.md) for Termux-X11 (`DISPLAY=10.0.2.2:0`), `podman`/`dockerd` on Android/Kotlin/Swift, OpenRC/systemd, and growing `--disk`, plus [Android, Kotlin & Swift Guide](android-and-mobile.md) for build scripts, full `VmOptions` reference, and troubleshooting.

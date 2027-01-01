@@ -7,8 +7,11 @@ Usage:
 Then connect any VNC viewer (macOS Screen Sharing, Remmina, TigerVNC) to:
     vnc://127.0.0.1:5900
 
-First run installs packages onto the 4 GiB sparse `desktop.ext4` overlay (~25s);
-subsequent runs boot straight into the desktop in ~3–5s.
+First run installs packages onto the 4 GiB sparse `desktop.ext4` overlay (note:
+Alpine 3.24's `xvfb` pulls `mesa-egl` ~260 MiB, so first install can take a few
+minutes over guest SLiRP); subsequent runs boot straight into the desktop in ~3–5s.
+For a lighter GUI without `Xvfb`, connect directly to a host X11 / Termux-X11 TCP
+server with `allow_lan=True` and `DISPLAY=10.0.2.2:0` (see `docs/recipes.md`).
 Zero Docker, zero KVM, zero root!
 """
 
@@ -19,6 +22,7 @@ VNC_PORT = 5900
 print("Booting Linux 7.x Wasm desktop VM...")
 with unkernel_rs.Vm(
     memory_mib=512,
+    cpus=2,
     data_disk="desktop.ext4",
     net=True,
     port_forwards=[f"127.0.0.1:{VNC_PORT}:5900"],
@@ -39,7 +43,7 @@ with unkernel_rs.Vm(
         "</dev/null >/tmp/x11vnc.log 2>&1 & "
         "for i in $(seq 1 30); do netstat -tln 2>/dev/null | grep -q ':5900 ' && break; sleep 0.5; done",
         user="root",
-        timeout_ms=180_000,
+        timeout_ms=420_000,
     )
     if not setup.ok:
         raise RuntimeError(f"Guest desktop setup failed:\n{setup.stderr_text}")

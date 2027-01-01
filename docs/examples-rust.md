@@ -163,4 +163,4 @@ Clone the repo and run any built-in example directly with `cargo run --release -
 - [`examples/freeze_on_ask.rs`](https://github.com/NJannasch/unkernel-rs/blob/main/examples/freeze_on_ask.rs) — Interactive Freeze-on-Ask approval callback
 - [`examples/python_warm_snapshot.rs`](https://github.com/NJannasch/unkernel-rs/blob/main/examples/python_warm_snapshot.rs) — Warm live-RAM checkpoint restore
 
-Full Rustdoc lives on [docs.rs/unkernel-rs](https://docs.rs/unkernel-rs).
+See [Advanced Recipes](recipes.md) for `dockerd`, `podman`, host X11 (`10.0.2.2:0`), and `data_disk` resizing. Full Rustdoc lives on [docs.rs/unkernel-rs](https://docs.rs/unkernel-rs).

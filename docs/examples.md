@@ -10,5 +10,6 @@ Pick your stack for progressive, copy-pasteable recipes starting from basic air-
 | **Python** | **[Python Examples](examples-python.md)** | Basic `Vm.exec()` / `shell()`, `:cow` diffs & `.uksnap` branching, ~40 ms `vm.fork()` & `KWSNAP1`, SSH/port forwarding, zero-MITM VMI TLS, Freeze-on-Ask, `VmPool`, `unkernel-mcp` |
 | **Rust** | **[Rust Examples](examples-rust.md)** | Basic `Vm::boot` + `ExecOptions`, `:cow` workspaces, `fork()` + `KWSNAP1` + `VmPool`, Freeze-on-Ask & SharedMemory VMI (`active_processes`), runnable `cargo run --example` list |
 | **Android, Kotlin & Swift** | **[Mobile Examples](examples-mobile.md)** | Unrooted Termux CLI, Android PEP 738 Python, Kotlin APK (`UnkernelVm`, `0700` `homeDir`, Freeze-on-Ask, `fork()`), and Swift macOS/iOS |
+| **Advanced Recipes** | **[Recipes & Cookbook](recipes.md)** | Collapsible multi-language guides for `dockerd` / `docker compose`, daemonless `podman`, OpenRC & Debian `systemd`, Termux-X11 / VNC GUIs, and growing `--disk` past 4 GiB |
 
 For exhaustive flag and API tables, see [CLI Reference](cli.md), [Python Bindings](python.md), and [Android, Kotlin & Swift Guide](android-and-mobile.md).

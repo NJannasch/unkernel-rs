@@ -9,6 +9,7 @@
   - [Python Examples](examples-python.md)
   - [Rust Examples](examples-rust.md)
   - [Android, Kotlin & Swift](examples-mobile.md)
+  - [Advanced Recipes](recipes.md)
 
 # References
 
