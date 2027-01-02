@@ -6,6 +6,7 @@
 //! `Store`s using a lock-free epoch check on task resume.
 
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,6 +25,11 @@ const CAP_SIMD: i32 = 32;
 const WARM_FLAG: i32 = 1;
 pub(crate) const MAX_JIT_MODULE_BYTES: usize = 64 * 1024;
 const MAX_JIT_FUNCTIONS: u32 = 8;
+const MAX_JIT_ATTEMPTS: usize = 262_144;
+const MAX_JIT_INPUT_BYTES: usize = 256 << 20;
+const MAX_JIT_NATIVE_BYTES: usize = 192 << 20;
+const MAX_JIT_LIVE_INSTANCES: usize = 262_144;
+const MAX_CACHED_MODULES: usize = 16_384;
 
 /// Runtime statistics for `kwemu` -> Cranelift dynamic guest block compilation.
 #[derive(Debug, Clone, Default, Serialize)]
@@ -69,29 +75,95 @@ struct JitInner {
     stats: JitStats,
 }
 
+struct CachedModule {
+    module: Module,
+    native_bytes: usize,
+    last_used: u64,
+}
+
 #[derive(Default)]
 pub(crate) struct JitBudget {
     attempts: usize,
     input_bytes: usize,
     native_bytes: usize,
     instances: usize,
+    cache_clock: u64,
+    module_cache: HashMap<[u8; 32], CachedModule>,
 }
 
 impl JitBudget {
     fn accepts(&self, len: usize) -> bool {
         len > 0
             && len <= MAX_JIT_MODULE_BYTES
-            && self.attempts < 16_384
-            && len <= (32 << 20) - self.input_bytes
-            && self.instances < 65_536
-            && self.native_bytes < 128 << 20
+            && self.attempts < MAX_JIT_ATTEMPTS
+            && len <= MAX_JIT_INPUT_BYTES.saturating_sub(self.input_bytes)
+            && self.instances < MAX_JIT_LIVE_INSTANCES
     }
+
     fn instance(&mut self) -> bool {
-        if self.instances >= 65_536 {
+        if self.instances >= MAX_JIT_LIVE_INSTANCES {
             return false;
         }
         self.instances += 1;
         true
+    }
+
+    fn release_instances(&mut self, count: usize) {
+        self.instances = self.instances.saturating_sub(count);
+    }
+
+    fn lookup_cached(&mut self, hash: &[u8; 32]) -> Option<Module> {
+        let clock = self.cache_clock.wrapping_add(1);
+        self.cache_clock = clock;
+        if let Some(entry) = self.module_cache.get_mut(hash) {
+            entry.last_used = clock;
+            return Some(entry.module.clone());
+        }
+        None
+    }
+
+    fn insert_cached(&mut self, hash: [u8; 32], module: Module, bytes: usize) -> Result<()> {
+        if bytes > MAX_JIT_NATIVE_BYTES {
+            return Err(format_err!("guest JIT module exceeds native budget"));
+        }
+        if let Some(existing) = self.module_cache.get_mut(&hash) {
+            let clock = self.cache_clock.wrapping_add(1);
+            self.cache_clock = clock;
+            existing.last_used = clock;
+            return Ok(());
+        }
+        while !self.module_cache.is_empty()
+            && (self.module_cache.len() >= MAX_CACHED_MODULES
+                || self.native_bytes.saturating_add(bytes) > MAX_JIT_NATIVE_BYTES)
+        {
+            let oldest_key = self
+                .module_cache
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(&k, _)| k);
+            if let Some(k) = oldest_key {
+                if let Some(evicted) = self.module_cache.remove(&k) {
+                    self.native_bytes = self.native_bytes.saturating_sub(evicted.native_bytes);
+                }
+            } else {
+                break;
+            }
+        }
+        if self.native_bytes.saturating_add(bytes) > MAX_JIT_NATIVE_BYTES {
+            return Err(format_err!("guest JIT budget exhausted"));
+        }
+        let clock = self.cache_clock.wrapping_add(1);
+        self.cache_clock = clock;
+        self.native_bytes += bytes;
+        self.module_cache.insert(
+            hash,
+            CachedModule {
+                module,
+                native_bytes: bytes,
+                last_used: clock,
+            },
+        );
+        Ok(())
     }
 }
 
@@ -109,6 +181,28 @@ pub struct TaskJitState {
     pub table: Option<Table>,
     saved_originals: HashMap<u32, Ref>,
     synced_epoch: u64,
+    budget: Option<Arc<Mutex<JitBudget>>>,
+    live_instances: usize,
+}
+
+impl TaskJitState {
+    fn record_instance(&mut self, budget: &Arc<Mutex<JitBudget>>) {
+        if self.budget.is_none() {
+            self.budget = Some(Arc::clone(budget));
+        }
+        self.live_instances += 1;
+    }
+}
+
+impl Drop for TaskJitState {
+    fn drop(&mut self) {
+        if self.live_instances > 0
+            && let Some(budget) = &self.budget
+            && let Ok(mut b) = budget.lock()
+        {
+            b.release_instances(self.live_instances);
+        }
+    }
 }
 
 impl SharedJitState {
@@ -190,16 +284,24 @@ impl SharedJitState {
                 Some(module) => {
                     // JIT is an optional speedup: if instantiation fails (e.g. Store instance cap),
                     // keep the safe interpreter fallback entry rather than trapping the kernel task.
-                    if self.budget.lock().unwrap().instance()
-                        && let Ok(func) =
-                            instantiate_jit_module(&mut store, engine, memory, table, &module)
-                    {
-                        if !task_jit.saved_originals.contains_key(&slot)
-                            && let Some(orig) = table.get(&mut store, idx)
-                        {
-                            task_jit.saved_originals.insert(slot, orig);
+                    if self.budget.lock().unwrap().instance() {
+                        match instantiate_jit_module(&mut store, engine, memory, table, &module) {
+                            Ok(func) => {
+                                task_jit.record_instance(&self.budget);
+                                if !task_jit.saved_originals.contains_key(&slot)
+                                    && let Some(orig) = table.get(&mut store, idx)
+                                {
+                                    task_jit.saved_originals.insert(slot, orig);
+                                }
+                                let _ = table.set(&mut store, idx, Ref::Func(Some(func)));
+                            }
+                            Err(_) => {
+                                self.budget.lock().unwrap().release_instances(1);
+                                if let Some(orig) = task_jit.saved_originals.remove(&slot) {
+                                    let _ = table.set(&mut store, idx, orig);
+                                }
+                            }
                         }
-                        let _ = table.set(&mut store, idx, Ref::Func(Some(func)));
                     } else if let Some(orig) = task_jit.saved_originals.remove(&slot) {
                         let _ = table.set(&mut store, idx, orig);
                     }
@@ -254,18 +356,41 @@ impl SharedJitState {
             // Ensure current task is synced before bumping epoch
             self.sync_task(&mut store, engine, memory, task_jit)?;
 
-            validate_jit_wasm(wasm_bytes)?;
-            let module = Module::new(engine, wasm_bytes)?;
-            {
-                let mut budget = self.budget.lock().unwrap();
-                let image = module.image_range();
-                let bytes = (image.end as usize).saturating_sub(image.start as usize);
-                if bytes > (128 << 20) - budget.native_bytes || !budget.instance() {
-                    return Err(format_err!("guest JIT budget exhausted"));
+            let hash: [u8; 32] = Sha256::digest(wasm_bytes).into();
+            let cached_mod = self.budget.lock().unwrap().lookup_cached(&hash);
+            let module = match cached_mod {
+                Some(m) => {
+                    if !self.budget.lock().unwrap().instance() {
+                        return Err(format_err!("guest JIT instance budget exhausted"));
+                    }
+                    m
                 }
-                budget.native_bytes += bytes;
-            }
-            let func = instantiate_jit_module(&mut store, engine, memory, table, &module)?;
+                None => {
+                    validate_jit_wasm(wasm_bytes)?;
+                    let m = Module::new(engine, wasm_bytes)?;
+                    let image = m.image_range();
+                    let bytes = (image.end as usize).saturating_sub(image.start as usize);
+                    let mut budget = self.budget.lock().unwrap();
+                    if !budget.instance() {
+                        return Err(format_err!("guest JIT instance budget exhausted"));
+                    }
+                    if let Err(e) = budget.insert_cached(hash, m.clone(), bytes) {
+                        budget.release_instances(1);
+                        return Err(e);
+                    }
+                    m
+                }
+            };
+            let func = match instantiate_jit_module(&mut store, engine, memory, table, &module) {
+                Ok(f) => {
+                    task_jit.record_instance(&self.budget);
+                    f
+                }
+                Err(e) => {
+                    self.budget.lock().unwrap().release_instances(1);
+                    return Err(e);
+                }
+            };
 
             if (flags & WARM_FLAG) != 0 {
                 let ty = func.ty(&store);
@@ -477,12 +602,53 @@ mod budget_tests {
         let first = SharedJitState::with_budget(true, budget.clone());
         let second = SharedJitState::with_budget(true, budget.clone());
         assert!(first.accepts(1));
-        budget.lock().unwrap().attempts = 16_384;
+        budget.lock().unwrap().attempts = MAX_JIT_ATTEMPTS;
         assert!(!second.accepts(1));
         let mut budget = budget.lock().unwrap();
-        budget.instances = 65_535;
+        budget.instances = MAX_JIT_LIVE_INSTANCES - 1;
         assert!(budget.instance());
         assert!(!budget.instance());
+    }
+
+    #[test]
+    fn task_jit_drop_releases_live_instance_budget() {
+        let budget = Arc::new(Mutex::new(JitBudget::default()));
+        {
+            let mut task_jit = TaskJitState::default();
+            assert!(budget.lock().unwrap().instance());
+            task_jit.record_instance(&budget);
+            assert!(budget.lock().unwrap().instance());
+            task_jit.record_instance(&budget);
+            assert_eq!(budget.lock().unwrap().instances, 2);
+        }
+        assert_eq!(budget.lock().unwrap().instances, 0);
+    }
+
+    #[test]
+    fn cross_vcpu_module_cache_deduplicates_and_evicts_by_budget() -> Result<()> {
+        let engine = Engine::default();
+        let wasm = build_test_module(1, false, false, false, &[wasm_encoder::Instruction::Nop]);
+        let module = Module::new(&engine, &wasm)?;
+        let hash: [u8; 32] = Sha256::digest(&wasm).into();
+
+        let mut budget = JitBudget::default();
+        assert!(budget.lookup_cached(&hash).is_none());
+        budget.insert_cached(hash, module.clone(), 4096)?;
+        assert_eq!(budget.native_bytes, 4096);
+        assert!(budget.lookup_cached(&hash).is_some());
+
+        // Inserting the exact same hash again must not double-charge native_bytes.
+        budget.insert_cached(hash, module.clone(), 4096)?;
+        assert_eq!(budget.native_bytes, 4096);
+        assert_eq!(budget.module_cache.len(), 1);
+
+        // Inserting a huge module triggers LRU eviction of the older entry.
+        let other_hash = [0xAAu8; 32];
+        budget.insert_cached(other_hash, module, MAX_JIT_NATIVE_BYTES - 1024)?;
+        assert!(budget.lookup_cached(&hash).is_none());
+        assert!(budget.lookup_cached(&other_hash).is_some());
+        assert_eq!(budget.native_bytes, MAX_JIT_NATIVE_BYTES - 1024);
+        Ok(())
     }
 
     fn build_test_module(

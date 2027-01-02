@@ -3885,7 +3885,7 @@ impl Vm {
         }
 
         if oci_config.is_some() {
-            let mut prep_oci = ExecOptions::shell(
+            let mut prep_script = String::from(
                 "mkdir -p /mnt/oci/proc /mnt/oci/dev /mnt/oci/sys /mnt/oci/etc/ssl/certs && \
                  mount -t proc proc /mnt/oci/proc 2>/dev/null || true; \
                  mount --bind /dev /mnt/oci/dev 2>/dev/null || true; \
@@ -3895,6 +3895,31 @@ impl Vm {
                    cat /etc/ssl/certs/ca-certificates.crt >> /mnt/oci/etc/ssl/certs/ca-certificates.crt 2>/dev/null || true; \
                  fi",
             );
+            // Bind-mount user 9P mounts into /mnt/oci so they remain visible after chroot.
+            // Uses single-quoted POSIX escaping and skips the OCI rootfs mount itself.
+            for (index, m) in cfg.mounts.iter().enumerate() {
+                if image_mount.as_ref().is_some_and(|(i, _)| *i == index) {
+                    continue;
+                }
+                let gp = m.guest_path.trim_end_matches('/');
+                if gp.is_empty() || gp == "/mnt/oci" || gp.starts_with("/mnt/oci/") {
+                    continue;
+                }
+                if !gp.starts_with('/') || gp.split('/').any(|seg| seg == "..") {
+                    continue;
+                }
+                let src = gp.replace('\'', "'\\''");
+                let dst = format!("/mnt/oci{gp}").replace('\'', "'\\''");
+                prep_script.push_str(&format!(
+                    "; mkdir -p '{dst}' && mount --bind '{src}' '{dst}' 2>/dev/null || true"
+                ));
+                if m.read_only {
+                    prep_script.push_str(&format!(
+                        "; mount -o remount,bind,ro '{dst}' 2>/dev/null || true"
+                    ));
+                }
+            }
+            let mut prep_oci = ExecOptions::shell(&prep_script);
             prep_oci.user = Some("root".to_string());
             prep_oci.timeout_ms = Some(15_000);
             let _ = exec_subprocess(&vsock, &prep_oci);

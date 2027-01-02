@@ -100,8 +100,13 @@ impl std::fmt::Debug for NetDeviceFactory {
 
 const RCVBUF: usize = 262_144;
 const SNDBUF_HIGH: usize = 524_288;
-const RTO_INITIAL: Duration = Duration::from_millis(800);
+/// Stop pushing new TCP data frames once the host->guest RX queue hits this
+/// watermark (FrameQueue caps at 512), leaving headroom for ACKs, DNS, and
+/// control segments so bulk downloads never suffer silent tail drops.
+const RX_FLUSH_HIGH_WATER: usize = 384;
+const RTO_INITIAL: Duration = Duration::from_millis(250);
 const RTO_MAX: Duration = Duration::from_secs(8);
+const TIMER_TICK: Duration = Duration::from_millis(25);
 const MAX_RETRIES: u32 = 8;
 const MIN_DNS_CACHE_TTL_SECS: u32 = 5;
 const INBOUND_FORWARD_LIMIT: usize = 64;
@@ -553,6 +558,7 @@ struct TcpConn {
     guest_fin: bool,
     rto: Duration,
     retries: u32,
+    dup_acks: u8,
     deadline: Option<Instant>,
     stream: Option<TcpStream>,
 }
@@ -713,13 +719,13 @@ impl NetStack {
             stop: AtomicBool::new(false),
         });
 
-        // Background retransmission timer watchdog (every 100ms)
+        // Background retransmission timer watchdog (every 25ms)
         let st_timer = Arc::downgrade(&stack);
         std::thread::Builder::new()
             .name("unkernel-net-timer".into())
             .spawn(move || {
                 loop {
-                    std::thread::sleep(Duration::from_millis(100));
+                    std::thread::sleep(TIMER_TICK);
                     let Some(s) = st_timer.upgrade() else { break };
                     if s.stop.load(Ordering::Relaxed) {
                         break;
@@ -815,20 +821,26 @@ impl NetStack {
         }
     }
 
-    fn emit(&self, frame: Vec<u8>) {
+    fn rx_queue_len(&self) -> usize {
+        self.inner.lock().unwrap().rx_queue.len()
+    }
+
+    fn emit(&self, frame: Vec<u8>) -> bool {
         if let Some(sink) = &self.frame_sink {
             if !self.stop.load(Ordering::Relaxed) {
                 sink(frame);
+                return true;
             }
-            return;
+            return false;
         }
         {
             let mut inner = self.inner.lock().unwrap();
             if inner.closed || !inner.rx_queue.push(frame) {
-                return;
+                return false;
             }
         }
         (self.raise_irq)();
+        true
     }
 
     fn is_ip_allowed(&self, ip: u32) -> bool {
@@ -1055,7 +1067,7 @@ impl NetStack {
         wnd: u16,
         opts: &[u8],
         payload: &[u8],
-    ) {
+    ) -> bool {
         let hl = 20 + opts.len();
         let total = hl + payload.len();
         let mut f = self.build_ip_frame(src_ip, self.guest_ip, PROTO_TCP, total, None);
@@ -1074,7 +1086,7 @@ impl NetStack {
         }
         let csum = l4_checksum(&f[34..34 + total], src_ip, self.guest_ip, PROTO_TCP);
         f[50..52].copy_from_slice(&csum.to_be_bytes());
-        self.emit(f);
+        self.emit(f)
     }
 
     fn handle_icmp(&self, f: &[u8], src: u32, dst: u32, l4: usize, end: usize) {
@@ -1518,6 +1530,7 @@ impl NetStack {
                 guest_fin: false,
                 rto: RTO_INITIAL,
                 retries: 0,
+                dup_acks: 0,
                 deadline: None,
                 stream: None,
             }));
@@ -2068,6 +2081,7 @@ impl NetStack {
             guest_fin: false,
             rto: RTO_INITIAL,
             retries: 0,
+            dup_acks: 0,
             deadline: None,
             stream: Some(stream),
         }));
@@ -2210,6 +2224,46 @@ impl NetStack {
         c.deadline = Some(Instant::now() + c.rto);
     }
 
+    /// Retransmit only the single oldest unacknowledged segment (`snd_una`)
+    /// rather than Go-Back-N re-blasting the whole window into `rx_queue`.
+    fn retransmit_head_locked(&self, c: &mut TcpConn) {
+        if c.state != TcpState::Established {
+            return;
+        }
+        let in_flight = seq_diff(c.snd_nxt, c.snd_una);
+        if in_flight <= 0 {
+            return;
+        }
+        let wnd = c.rcv_wnd();
+        if !c.sendq.is_empty() {
+            let n = c.sendq.len().min(in_flight as usize).min(c.mss);
+            let seg: Vec<u8> = c.sendq.iter().take(n).copied().collect();
+            let _ = self.send_tcp_raw(
+                c.key.dst_ip,
+                c.key.dst_port,
+                c.key.gport,
+                c.snd_una,
+                c.rcv_nxt,
+                TCP_PSH | TCP_ACK,
+                wnd,
+                &[],
+                &seg,
+            );
+        } else if c.fin_sent {
+            let _ = self.send_tcp_raw(
+                c.key.dst_ip,
+                c.key.dst_port,
+                c.key.gport,
+                c.snd_una,
+                c.rcv_nxt,
+                TCP_FIN | TCP_ACK,
+                wnd,
+                &[],
+                &[],
+            );
+        }
+    }
+
     fn flush_locked(&self, c: &mut TcpConn) {
         if c.state != TcpState::Established {
             return;
@@ -2226,13 +2280,16 @@ impl NetStack {
             if unsent == 0 || room <= 0 {
                 break;
             }
+            if self.frame_sink.is_none() && self.rx_queue_len() >= RX_FLUSH_HIGH_WATER {
+                break;
+            }
             let n = unsent.min(room as usize).min(c.mss);
             let mut seg = Vec::with_capacity(n);
             for i in 0..n {
                 seg.push(c.sendq[off_u + i]);
             }
             let wnd = c.rcv_wnd();
-            self.send_tcp_raw(
+            if !self.send_tcp_raw(
                 c.key.dst_ip,
                 c.key.dst_port,
                 c.key.gport,
@@ -2242,23 +2299,27 @@ impl NetStack {
                 wnd,
                 &[],
                 &seg,
-            );
+            ) {
+                break;
+            }
             c.snd_nxt = c.snd_nxt.wrapping_add(n as u32);
             sent = true;
         }
-        if c.remote_eof && !c.fin_sent && seq_diff(c.snd_nxt, c.snd_una) as usize == c.sendq.len() {
-            let wnd = c.rcv_wnd();
-            self.send_tcp_raw(
+        if c.remote_eof
+            && !c.fin_sent
+            && seq_diff(c.snd_nxt, c.snd_una) as usize == c.sendq.len()
+            && self.send_tcp_raw(
                 c.key.dst_ip,
                 c.key.dst_port,
                 c.key.gport,
                 c.snd_nxt,
                 c.rcv_nxt,
                 TCP_FIN | TCP_ACK,
-                wnd,
+                c.rcv_wnd(),
                 &[],
                 &[],
-            );
+            )
+        {
             c.snd_nxt = c.snd_nxt.wrapping_add(1);
             c.fin_sent = true;
             sent = true;
@@ -2338,12 +2399,24 @@ impl NetStack {
                     }
                     c.snd_una = ack;
                     c.retries = 0;
+                    c.dup_acks = 0;
                     c.rto = RTO_INITIAL;
                     c.deadline = if c.snd_una != c.snd_nxt {
                         Some(Instant::now() + c.rto)
                     } else {
                         None
                     };
+                } else if c.state == TcpState::Established
+                    && ack == c.snd_una
+                    && seq_lt(c.snd_una, c.snd_nxt)
+                    && payload.is_empty()
+                    && (flags & (TCP_FIN | TCP_SYN)) == 0
+                {
+                    c.dup_acks = c.dup_acks.saturating_add(1);
+                    if c.dup_acks == 3 {
+                        self.retransmit_head_locked(&mut c);
+                        c.deadline = Some(Instant::now() + c.rto);
+                    }
                 }
 
                 if c.state == TcpState::Established {
@@ -2888,6 +2961,13 @@ impl NetStack {
                     self.reject_conn(&conn);
                     continue;
                 }
+                // Resume any established stream that paused at RX_FLUSH_HIGH_WATER
+                if c.state == TcpState::Established {
+                    let in_flight = seq_diff(c.snd_nxt, c.snd_una);
+                    if in_flight >= 0 && (in_flight as usize) < c.sendq.len() {
+                        self.flush_locked(&mut c);
+                    }
+                }
                 let Some(dl) = c.deadline else { continue };
                 if now < dl {
                     continue;
@@ -2916,9 +2996,8 @@ impl NetStack {
                         c.snd_nxt = c.iss;
                         self.send_syn_ack_locked(&mut c);
                     } else if seq_diff(c.snd_nxt, c.snd_una) > 0 {
-                        c.snd_nxt = c.snd_una;
-                        c.fin_sent = false;
-                        self.flush_locked(&mut c);
+                        self.retransmit_head_locked(&mut c);
+                        c.deadline = Some(now + c.rto);
                     } else if !c.sendq.is_empty() {
                         let wnd = c.rcv_wnd();
                         self.send_tcp_raw(
@@ -3791,6 +3870,104 @@ mod tests {
             *seen_targets.lock().unwrap(),
             vec!["other-tenant.cdn.example:80".to_string()]
         );
+        stack.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn flush_respects_rx_high_water_and_three_dup_acks_fast_retransmit() -> wasmtime::Result<()> {
+        let stack = NetStack::new_with_resolvers(
+            NetConfig {
+                enabled: true,
+                allow_lan: true,
+                ..Default::default()
+            },
+            vec![],
+            None,
+            Arc::new(|| {}),
+        )?;
+        let key = TcpKey {
+            gport: 52123,
+            dst_ip: u32::from(Ipv4Addr::new(93, 184, 216, 34)),
+            dst_port: 80,
+        };
+        let permit = stack.connections.acquire(64).expect("permit");
+        let iss = 1000u32;
+        let conn = Arc::new(Mutex::new(TcpConn {
+            _permit: permit,
+            key,
+            is_inbound: false,
+            domain: None,
+            sni: None,
+            proc: None,
+            opened_at: Instant::now(),
+            last_activity: Instant::now(),
+            bytes_tx: 0,
+            bytes_rx: 0,
+            inspected_first_tx: true,
+            preface: Preface::default(),
+            mitm_http: MitmHttpGate::default(),
+            mitm_host_approved: false,
+            rx_scrubber: SecretScrubber::default(),
+            sinkhole: None,
+            tx_lock: Arc::new(Mutex::new(())),
+            connected_ok: true,
+            vmi_tls: None,
+            mitm: None,
+            irs: 1,
+            rcv_nxt: 2,
+            iss,
+            snd_una: iss + 1,
+            snd_nxt: iss + 1,
+            mss: 1000,
+            snd_wscale: 0,
+            rcv_wscale: 0,
+            snd_wl: iss + 1 + 65535,
+            sendq: VecDeque::new(),
+            state: TcpState::Established,
+            remote_eof: false,
+            fin_sent: false,
+            guest_fin: false,
+            rto: RTO_INITIAL,
+            retries: 0,
+            dup_acks: 0,
+            deadline: None,
+            stream: None,
+        }));
+
+        // 1. Pre-fill rx_queue right up to RX_FLUSH_HIGH_WATER - 2.
+        for _ in 0..(RX_FLUSH_HIGH_WATER - 2) {
+            assert!(stack.emit(vec![0u8; 64]));
+        }
+        {
+            let mut c = conn.lock().unwrap();
+            assert!(c.enqueue(&vec![0xAB; 5000])); // 5 segments of 1000 B
+            stack.flush_locked(&mut c);
+            // Only 2 segments should have been sent before hitting RX_FLUSH_HIGH_WATER.
+            assert_eq!(seq_diff(c.snd_nxt, c.snd_una), 2000);
+            assert_eq!(stack.rx_queue_len(), RX_FLUSH_HIGH_WATER);
+        }
+
+        // Drain rx_queue and flush remaining 3 segments.
+        while stack.recv_frame().is_some() {}
+        {
+            let mut c = conn.lock().unwrap();
+            stack.flush_locked(&mut c);
+            assert_eq!(seq_diff(c.snd_nxt, c.snd_una), 5000);
+        }
+        while stack.recv_frame().is_some() {}
+
+        // 2. Three duplicate ACKs for snd_una must fast-retransmit ONLY 1 segment (snd_una).
+        stack.tcp_segment(&conn, 2, iss + 1, TCP_ACK, 65535, &[]);
+        stack.tcp_segment(&conn, 2, iss + 1, TCP_ACK, 65535, &[]);
+        assert_eq!(stack.rx_queue_len(), 0);
+        stack.tcp_segment(&conn, 2, iss + 1, TCP_ACK, 65535, &[]);
+        assert_eq!(stack.rx_queue_len(), 1);
+        let frame = stack.recv_frame().expect("retransmitted segment");
+        let seq = u32::from_be_bytes([frame[38], frame[39], frame[40], frame[41]]);
+        assert_eq!(seq, iss + 1);
+        assert_eq!(frame.len(), 14 + 20 + 20 + 1000);
+
         stack.shutdown();
         Ok(())
     }

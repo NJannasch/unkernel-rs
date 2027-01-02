@@ -503,6 +503,27 @@ fn cache_file(dir: &Dir, name: &str) -> io::Result<File> {
     Ok(file)
 }
 
+/// Atomically publish a cache file inside `dir` via a staged `rename`.
+/// Avoids `cap_tempfile::TempFile::replace()`, which uses `O_TMPFILE` +
+/// `linkat("/proc/self/fd/...", ...)` and fails with `EACCES` under Android SELinux.
+fn write_cache_file_atomic(
+    dir: &Dir,
+    dest_name: &str,
+    write_fn: impl FnOnce(&mut cap_tempfile::cap_std::fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    let stage = cap_tempfile::tempdir_in(dir)?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    cap_tempfile::cap_std::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    {
+        let mut file = stage.open_with("payload", &opts)?;
+        write_fn(&mut file)?;
+        file.flush()?;
+    }
+    stage.rename("payload", dir, dest_name)
+}
+
 fn fetch_recipe(
     registry: &mut Registry,
     base: &str,
@@ -670,9 +691,10 @@ pub fn fetch_oci_rootfs(
             )?;
             if signing_key.is_some() {
                 blob.rewind()?;
-                let mut tmp = cap_tempfile::TempFile::new(&dir)?;
-                io::copy(&mut blob, &mut tmp)?;
-                tmp.replace(&blob_name)?;
+                write_cache_file_atomic(&dir, &blob_name, |tmp| {
+                    io::copy(&mut blob, tmp)?;
+                    Ok(())
+                })?;
             }
         }
         blob.rewind()?;
@@ -700,10 +722,11 @@ pub fn fetch_oci_rootfs(
         if bytes.len() as u64 > 3 * MAX_JSON {
             bail!("OCI manifest exceeds cache limit");
         }
-        let mut tmp = cap_tempfile::TempFile::new(&dir)?;
-        tmp.write_all(ring::hmac::sign(key, &bytes).as_ref())?;
-        tmp.write_all(&bytes)?;
-        tmp.replace(&recipe_name)?;
+        let sig = ring::hmac::sign(key, &bytes);
+        write_cache_file_atomic(&dir, &recipe_name, |tmp| {
+            tmp.write_all(sig.as_ref())?;
+            tmp.write_all(&bytes)
+        })?;
     }
 
     Ok(OciRootfs {
@@ -737,6 +760,29 @@ mod tests {
         signed.push(b' ');
         dir.write("manifest", signed)?;
         assert!(read_recipe(&dir, "manifest", &key).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn write_cache_file_atomic_creates_replaces_and_cleans_up() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = Dir::open_ambient_dir(temp.path(), cap_tempfile::ambient_authority())?;
+
+        write_cache_file_atomic(&dir, "item.blob", |f| f.write_all(b"first"))?;
+        assert_eq!(fs::read(temp.path().join("item.blob"))?, b"first");
+        assert_eq!(fs::read_dir(temp.path())?.count(), 1);
+
+        write_cache_file_atomic(&dir, "item.blob", |f| f.write_all(b"second-version"))?;
+        assert_eq!(fs::read(temp.path().join("item.blob"))?, b"second-version");
+        assert_eq!(fs::read_dir(temp.path())?.count(), 1);
+
+        let err = write_cache_file_atomic(&dir, "item.blob", |f| {
+            f.write_all(b"partial")?;
+            Err(io::Error::other("simulated failure"))
+        });
+        assert!(err.is_err());
+        assert_eq!(fs::read(temp.path().join("item.blob"))?, b"second-version");
+        assert_eq!(fs::read_dir(temp.path())?.count(), 1);
         Ok(())
     }
 

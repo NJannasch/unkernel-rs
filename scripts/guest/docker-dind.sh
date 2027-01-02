@@ -11,28 +11,61 @@ set -eu
 
 USER_CMD="${USER_CMD:-$*}"
 
-mkdir -p /run /tmp /var/lib/docker /sys/fs/cgroup
+mkdir -p /run /tmp /var/tmp /var/lib/docker /var/lib/containerd /sys/fs/cgroup
 mount -t tmpfs tmpfs /run
 mount -t tmpfs tmpfs /tmp
+mount -t tmpfs tmpfs /var/tmp
 mount -t cgroup2 none /sys/fs/cgroup
 if [ -b /dev/wdb ]; then
   mount /dev/wdb /var/lib/docker
 else
   mount -t tmpfs tmpfs /var/lib/docker
 fi
+mount -t tmpfs tmpfs /var/lib/containerd
 
-dockerd --host=unix:///run/docker.sock >/tmp/dockerd.log 2>&1 &
+CPID=""
+DPID=""
+cleanup() {
+  [ -n "$DPID" ] && kill "$DPID" 2>/dev/null || true
+  [ -n "$CPID" ] && kill "$CPID" 2>/dev/null || true
+  [ -n "$DPID" ] && wait "$DPID" 2>/dev/null || true
+  [ -n "$CPID" ] && wait "$CPID" 2>/dev/null || true
+}
+trap cleanup EXIT
+
+CONTAINERD_ARG=""
+if command -v containerd >/dev/null 2>&1; then
+  containerd >/tmp/containerd.log 2>&1 &
+  CPID=$!
+  i=0
+  while [ "$i" -lt 300 ]; do
+    [ -S /run/containerd/containerd.sock ] && break
+    kill -0 "$CPID" 2>/dev/null || break
+    sleep 0.2
+    i=$((i + 1))
+  done
+  if [ ! -S /run/containerd/containerd.sock ]; then
+    echo "error: containerd failed to start" >&2
+    tail -n 30 /tmp/containerd.log >&2 || true
+    exit 1
+  fi
+  CONTAINERD_ARG="--containerd=/run/containerd/containerd.sock"
+fi
+
+# shellcheck disable=SC2086
+dockerd --host=unix:///run/docker.sock $CONTAINERD_ARG --storage-driver=overlay2 >/tmp/dockerd.log 2>&1 &
 DPID=$!
-trap 'kill "$DPID" 2>/dev/null || true; wait "$DPID" 2>/dev/null || true' EXIT
 
 ready=0
-for i in $(seq 1 25); do
-  if docker -H unix:///run/docker.sock info >/dev/null 2>&1; then
+i=0
+while [ "$i" -lt 300 ]; do
+  if [ -S /run/docker.sock ]; then
     ready=1
     break
   fi
   kill -0 "$DPID" 2>/dev/null || break
-  sleep 1
+  sleep 0.2
+  i=$((i + 1))
 done
 
 if [ "$ready" -ne 1 ]; then
