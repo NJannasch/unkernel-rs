@@ -13,9 +13,9 @@ Boot a disposable Linux VM in **~185 ms** (**~51 MiB RAM**), mount your repo in 
 
 > **Air-gapped by default:** Every VM boots with **no outbound network access** until you explicitly enable networking — pass `--net` (or `--allow-host <domain>`) in the CLI, `net=True` (or `allow_hosts=[...]`) in Python, or `NetConfig` in Rust.
 
-Engineering write-ups: [Linux VM in `pip install`](https://njannasch.dev/blog/linux-vm-in-pip-install-unkernel-rs/) · [Quickstart Snippet](https://njannasch.dev/snippets/unkernel-rs-quickstart/) · [Linux AI Agent Sandboxing Guide](https://njannasch.dev/guides/sandboxing-ai-agents-linux/).
+Engineering write-ups: [Podman, Docker & k3s on Unrooted Android](https://njannasch.dev/blog/podman-docker-k3s-unrooted-android/) · [Linux 7 on Android 17 APK](https://njannasch.dev/blog/linux-7-android-17-apk-unkernel-rs/) · [Linux VM in `pip install`](https://njannasch.dev/blog/linux-vm-in-pip-install-unkernel-rs/) · [Quickstart Snippet](https://njannasch.dev/snippets/unkernel-rs-quickstart/) · [Linux AI Agent Sandboxing Guide](https://njannasch.dev/guides/sandboxing-ai-agents-linux/).
 
-Reference docs: **[Live Docs](https://njannasch.github.io/unkernel-rs/)** · [`examples`](docs/examples.md) (CLI, Rust, Python & Android) · [`recipes`](docs/recipes.md) & [`scripts/`](scripts/) · [`cli`](docs/cli.md) · [`python`](docs/python.md) · [`android-and-mobile`](docs/android-and-mobile.md) · [`llms.txt`](llms.txt).
+Reference docs: **[Live Docs](https://njannasch.github.io/unkernel-rs/)** · [`examples`](docs/examples.md) (CLI, Rust, Python & Android) · [`recipes`](docs/recipes.md) & [`scripts/guest/`](scripts/guest/) · [`cli`](docs/cli.md) · [`python`](docs/python.md) · [`android-and-mobile`](docs/android-and-mobile.md) · [`llms.txt`](llms.txt).
 
 ![unkernel-rs running an air-gapped Linux 7.3.4+ command with a :cow mount and unified diff preview](assets/demo.gif)
 
@@ -30,27 +30,10 @@ cargo install unkernel-rs
 cargo add unkernel-rs
 ```
 
-**Android / Termux (experimental, no root required):**
-- Download the precompiled `aarch64-linux-android` CLI archive from [GitHub Releases](https://github.com/NJannasch/unkernel-rs/releases), or build inside [Termux](https://termux.dev/en/) with `pkg install rust clang && cargo install unkernel-rs`.
-- For Python on Android (Python 3.13+ / PEP 738), `pip install unkernel-rs` installs prebuilt `android_24_arm64_v8a` / `android_24_x86_64` wheels.
-- To embed `unkernel-rs` directly inside an Android APK (`untrusted_app` SELinux sandbox, 16 KiB aligned, ~550–750 ms warm boot on Android 16), see the interactive Material 3 UniFFI Kotlin app in [`examples/android-kotlin/`](examples/android-kotlin/), the minimal raw-JNI demo in [`examples/android-app/`](examples/android-app/), or the UniFFI **Kotlin (Android) & Swift** bindings in [`bindings/uniffi/`](bindings/uniffi/) (including [`bindings/uniffi/examples/swift-cli/`](bindings/uniffi/examples/swift-cli/)).
-- Host Linux Landlock (`--sandbox`) is automatically skipped on Android; instead of running `dockerd` inside the guest, pull and run OCI/Docker Hub images directly with `unkernel-rs exec --net --image alpine:3.21 -- sh`.
-
-<details>
-<summary><strong>Why native <code>unkernel-rs</code> on Android instead of Wasm in a browser?</strong></summary>
-
-Use **browser Wasm** for zero-install demos, docs, or throwaway playgrounds where sending a URL beats everything else. Use **native `unkernel-rs` on Android** when building a native app, on-device AI agent sandbox, offline dev tool, or Termux/Python workflow that hits browser platform limits:
-
-| Capability | Wasm in Android Browser *(Chrome / WebView)* | Native `unkernel-rs` on Android *(APK / Termux / Python)* |
-| --- | --- | --- |
-| **Networking** | No raw TCP/UDP/DNS; blocked by CORS — requires a remote WebSocket/VPN relay server. | **Direct OS sockets:** air-gapped by default, opt-in `--allow-host` HTTPS, `--sinkhole`, and direct OCI/Docker Hub pulls with **zero relay server**. |
-| **Local files & `:cow`** | Android Chrome lacks `showDirectoryPicker()`; files live in evictable OPFS storage. | Mounts real app/Termux folders over **9P2000.L `:cow`** with unified patch preview (`workspaceDiff` / `commit` / `discard`). |
-| **JSPI & compatibility** | Browser `unkernel` requires **JSPI + `SharedArrayBuffer` (COOP/COEP)** — flaky or missing in Android WebView, Firefox, and older Chromium. | **Zero JSPI, zero browser headers.** Native `wasmtime` SMP host runs identically across Android API 24–36 (`arm64-v8a` / `x86_64`). |
-| **Startup, RAM & lifecycle** | Re-JITs on reload; heavy V8/Chromium RSS; Android aggressively kills background tabs. | **HMAC-signed `.cwasm` AOT cache** on disk (**~550 ms warm boot**) and survives app switches in a foreground service or Termux. |
-| **Security & agent hooks** | Browser JS lacks OS-level syscall interception outside the tab or Android Keystore separation. | Native **Freeze-on-Ask** (`AlertDialog` halting the guest kernel mid-syscall), **SharedMemory VMI**, host-side secret injection, live `fork()`, and portable **`KWSNAP1`** checkpoints across phone and desktop. |
-| **Distribution** | **Wins here:** open a link with zero install and no store review. | Ships via APK, Termux binary, or Python wheel (Play Store apps executing downloaded payloads require store policy compliance). |
-
-</details>
+**Android / Termux (experimental, verified on unrooted Android 16 & 17):**
+- **CLI & Python:** Download the precompiled `aarch64-linux-android` CLI archive from [GitHub Releases](https://github.com/NJannasch/unkernel-rs/releases), build in [Termux](https://termux.dev/en/) (`pkg install rust clang && cargo install unkernel-rs`), or install PEP 738 wheels (`android_24_arm64_v8a` / `android_24_x86_64`) via `pip install unkernel-rs` on Python 3.13+.
+- **Android APK & Swift:** Embed inside an `untrusted_app` SELinux APK (16 KiB aligned, ~550–750 ms warm boot) using [`examples/android-kotlin/`](examples/android-kotlin/) (Material 3 UniFFI), [`examples/android-app/`](examples/android-app/) (raw JNI), or the UniFFI **Kotlin & Swift** bindings in [`bindings/uniffi/`](bindings/uniffi/).
+- **Containers & k3s on Android (no root):** Host Landlock (`--sandbox`) is auto-skipped on Android. For the fastest path (~1 s, host hardware TLS), run OCI images directly with `unkernel-rs exec --net --image alpine:3.21 -- sh` (with `-m` host bind-mounts and `-p` port forwarding); or run full **Podman, `dockerd` + Docker Compose, or `k3s`** inside the guest (see [`scripts/guest/`](scripts/guest/) and the [Android containers write-up](https://njannasch.dev/blog/podman-docker-k3s-unrooted-android/)).
 
 ---
 
@@ -211,6 +194,22 @@ unkernel-rs replay ./tl diff-ram 0 1 --json
 ## Deep Dives
 
 <details>
+<summary><strong>Why native <code>unkernel-rs</code> on Android instead of Wasm in a browser?</strong></summary>
+
+Use **browser Wasm** for zero-install demos, docs, or throwaway playgrounds where sending a URL beats everything else. Use **native `unkernel-rs` on Android** when building a native app, on-device AI agent sandbox, offline dev tool, or Termux/Python workflow that hits browser platform limits:
+
+| Capability | Wasm in Android Browser *(Chrome / WebView)* | Native `unkernel-rs` on Android *(APK / Termux / Python)* |
+| --- | --- | --- |
+| **Networking** | No raw TCP/UDP/DNS; blocked by CORS — requires a remote WebSocket/VPN relay server. | **Direct OS sockets:** air-gapped by default, opt-in `--allow-host` HTTPS, `--sinkhole`, `-p` port forwarding, and direct OCI/Docker Hub pulls with **zero relay server**. |
+| **Local files & `:cow`** | Android Chrome lacks `showDirectoryPicker()`; files live in evictable OPFS storage. | Mounts real app/Termux folders over **9P2000.L `:cow`** with unified patch preview (`workspaceDiff` / `commit` / `discard`). |
+| **JSPI & compatibility** | Browser `unkernel` requires **JSPI + `SharedArrayBuffer` (COOP/COEP)** — flaky or missing in Android WebView, Firefox, and older Chromium. | **Zero JSPI, zero browser headers.** Native `wasmtime` SMP host runs identically across Android API 24–37 (verified on Android 16 & 17, `arm64-v8a` / `x86_64`). |
+| **Startup, RAM & lifecycle** | Re-JITs on reload; heavy V8/Chromium RSS; Android aggressively kills background tabs. | **HMAC-signed `.cwasm` AOT cache** on disk (**~550 ms warm boot**) and survives app switches in a foreground service or Termux. |
+| **Security & agent hooks** | Browser JS lacks OS-level syscall interception outside the tab or Android Keystore separation. | Native **Freeze-on-Ask** (`AlertDialog` halting the guest kernel mid-syscall), **SharedMemory VMI**, host-side secret injection, live `fork()`, and portable **`KWSNAP1`** checkpoints across phone and desktop. |
+| **Distribution** | **Wins here:** open a link with zero install and no store review. | Ships via APK, Termux binary, or Python wheel (Play Store apps executing downloaded payloads require store policy compliance). |
+
+</details>
+
+<details>
 <summary><strong>Architecture: How Linux runs in Wasmtime without Node.js or JSPI</strong></summary>
 
 Upstream `unkernel` relies on V8/Node's experimental WebAssembly JSPI (`WebAssembly.Suspending`) to suspend/resume Linux kernel task stacks during `wasm_switch_to`.
@@ -255,8 +254,10 @@ unkernel-rs fetch
 # Check host readiness, cache state, and Landlock ABI support
 unkernel-rs doctor
 
-# List downloaded distro images and their paths, including in offline sessions
+# List downloaded distro images and inspect or clear local artifact caches
 unkernel-rs images
+unkernel-rs cache status
+unkernel-rs cache clear          # clears distro + OCI caches; add --all for kernels & .cwasm too
 
 # Boot four vCPUs and check the number available to guest programs
 unkernel-rs exec --cpus 4 --mem 512 -- nproc
@@ -284,10 +285,14 @@ unkernel-rs exec --sandbox --net --allow-host alpinelinux.org \
   --disk ./state.ext4 -u root -- apk add --no-cache jq
 unkernel-rs exec --sandbox --offline --disk ./state.ext4 --disk-snapshot -- jq --version
 
-# Boot Debian 13, FreeBSD 16, or any Docker Hub / OCI image (--image)
+# Boot Debian 13, FreeBSD 16, or any Docker Hub / OCI image (--image) with host mounts & port forwarding
 unkernel-rs exec --distro debian --mem 384 -- uname -a
 unkernel-rs exec --distro freebsd --tcp-console 127.0.0.1:2323 -- true
-unkernel-rs exec --image alpine:3.21 -- cat /etc/os-release
+unkernel-rs exec --image alpine:3.21 -m ./app:/app:ro -p 127.0.0.1:8080:8080 -- sh -c 'cat /etc/os-release'
+
+# Run Podman or Docker DinD inside the guest via ready-to-pipe scripts/guest/*.sh
+unkernel-rs exec --net --mem 512 --stdin < scripts/guest/podman.sh
+unkernel-rs exec --net --mem 768 --stdin < scripts/guest/docker-dind.sh
 
 # Hard epoch timeout, interactive PTY shell, or multi-VM virtual L2 switch lab (--pcap)
 unkernel-rs exec --sandbox --vm-timeout-ms 1500 -- sh -c 'while :; do :; done'
@@ -300,7 +305,7 @@ The CLI and Python share a per-user cache. Set `UNKERNEL_RS_CACHE_DIR` to change
 
 Compiled kernels are authenticated with a per-user key held outside the artifact cache. If the key is unavailable or a cache entry fails verification, the host compiles from Wasm. Single-CPU and multi-CPU kernels have separate entries. Use `--no-disk-cache` or `Vm(no_disk_cache=True)` for in-process reuse only.
 
-OCI pulls verify the size and SHA-256 of each referenced manifest, config, and layer before use. A pull can contain up to 128 layers, 512 MiB per compressed layer, 2 GiB of compressed layers in total, and 4 GiB of decoded tar data. Run each `--image` once online after upgrading to populate the verified cache for `--offline`. Each boot verifies the cached layer contents and unpacks them into a private root filesystem. Windows imports also retain Linux symlinks and permissions.
+OCI pulls verify the size and SHA-256 of each referenced manifest, config, and layer before use. A pull can contain up to 128 layers, 512 MiB per compressed layer, 2 GiB of compressed layers in total, and 4 GiB of decoded tar data. Run each `--image` once online after upgrading to populate the verified cache for `--offline`. Each boot verifies the cached layer contents, unpacks them into a private root filesystem, and bind-mounts any user `-m` 9P mounts into the container (preserving `:ro` read-only mounts). Windows imports also retain Linux symlinks and permissions.
 
 With `--allow-host`, outbound connections require a current DNS answer and a matching TLS server name or HTTP/1.x `Host` header. Plain HTTP supports origin-form requests and fixed-length bodies. Protocol upgrades and chunked request bodies are rejected under this policy.
 
